@@ -9,3 +9,8 @@ local.properties
 
 __pycache__/
 *.pyc
+
+# Local diagnostic captures
+/infinifolder-*.log
+/infinifolder-*.json
+/infinifolder-debug-*.png

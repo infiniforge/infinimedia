@@ -6,7 +6,7 @@ InfiniMedia is Infiniforge's standalone media player for audio, video, and image
 
 - Build this repository from its own checkout with its pinned library dependencies and documented Android toolchain. Do not depend on sibling application source, build outputs, or workspace-level paths.
 - Keep this app's Gradle build independent. Use public APIs from linked libraries such as libinfinisound, libinfinivideo, libinfinifx, libinfiniselect, and libinfiniui where appropriate; do not make another app a build dependency.
-- Use Android SAF and granted content URIs as the baseline for opening media. Integrate with Infinifolder through documented storage/provider contracts when available, and handle its absence gracefully.
+- Use the pinned libinfiniselect APIs for media selection, source resolution, URI grants, and user-chosen destinations. Do not invoke SAF pickers directly; the library owns that fallback. Keep local-file workflows useful when Infinifolder is absent.
 - Keep queue entries and saved playlists based on stable, authoritative resource identities. Do not persist temporary relay links or another app's private paths.
 - Keep reusable decoding and processing in libraries where that fits their API boundaries; keep player UI, queue behavior, and app-owned state in this application.
 

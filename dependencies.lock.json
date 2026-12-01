@@ -3,7 +3,7 @@
   "repositories": {
     "libinfinicanvas": {
       "url": "https://github.com/infiniforge/libinfinicanvas.git",
-      "commit": "a86069cce3bc6d7775098d97bfc2669d7e6789a7"
+      "commit": "e4de309c7b91b807259417e43c91cb795e57bade"
     },
     "libinfinicore": {
       "url": "https://github.com/infiniforge/libinfinicore.git",
@@ -11,7 +11,7 @@
     },
     "libinfinifx": {
       "url": "https://github.com/infiniforge/libinfinifx.git",
-      "commit": "73291cfa9607f2b11885e5ef739ada88e2df854b"
+      "commit": "f4466cb45787415988825556b0bf844757f2fff1"
     },
     "libinfiniscribe": {
       "url": "https://github.com/infiniforge/libinfiniscribe.git",
