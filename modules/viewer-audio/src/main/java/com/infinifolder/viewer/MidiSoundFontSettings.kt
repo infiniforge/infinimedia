@@ -60,7 +60,7 @@ internal object MidiSoundFontSettings {
         val destination = File(directory, "user-soundfont.$extension")
         val temporary = File.createTempFile("user-soundfont-", ".partial", directory)
         try {
-            val source = resolver.openInputStream(uri) ?: throw IOException("Cannot read the selected soundfont")
+            val source = io.github.gretchycat.infiniselect.StorageAccess.openRead(context, uri)
             source.use { input ->
                 val header = ByteArray(12)
                 readFully(input, header)

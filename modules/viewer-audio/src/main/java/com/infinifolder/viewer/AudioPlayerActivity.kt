@@ -592,7 +592,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             ?: intent?.data?.let { runCatching { contentResolver.getType(it) }.getOrNull() }
         val directoryAccessUri = intent?.getStringExtra(FileSelectionContract.EXTRA_RESULT_DIRECTORY)
             ?.takeIf(String::isNotBlank)?.let(Uri::parse)
-            ?: intent?.data?.takeIf { directoryMimeHint == android.provider.DocumentsContract.Document.MIME_TYPE_DIR }
+            ?: intent?.data?.takeIf { directoryMimeHint == io.github.gretchycat.infiniselect.StorageAccess.DIRECTORY_MIME_TYPE }
         if (intent?.action == Intent.ACTION_SEND_MULTIPLE && directoryAccessUri == null) {
             val streams = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
             if (streams.isNotEmpty()) {
@@ -609,7 +609,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             else startService(restoreIntent)
             return
         }
-        if (directoryAccessUri != null || directoryMimeHint == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+        if (directoryAccessUri != null || directoryMimeHint == io.github.gretchycat.infiniselect.StorageAccess.DIRECTORY_MIME_TYPE) {
             val directoryUri = directoryAccessUri ?: requestedUri
             val directoryReference = intent?.getStringExtra(FileSelectionContract.EXTRA_RESULT_DIRECTORY_REFERENCE)
                 ?: intent?.getStringExtra(FileSelectionContract.EXTRA_RESULT_AUTHORITATIVE_URI)
@@ -987,7 +987,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         source.getStringArrayListExtra(io.github.gretchycat.infiniselect.FileSelectionContract.EXTRA_RESULT_URIS)
             ?.mapNotNullTo(uris) { runCatching { Uri.parse(it) }.getOrNull() }
         uris.removeAll(InfiniSelect::isTemporaryAccessUri)
-        uris.forEach { uri -> runCatching { contentResolver.takePersistableUriPermission(uri, flags) } }
+        uris.forEach { uri -> runCatching { io.github.gretchycat.infiniselect.StorageAccess.retain(this, uri, flags) } }
     }
 
     private fun savePlaylistExternally() {
@@ -3556,10 +3556,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 else "Using $selected. The soundfont is stored privately by InfiniFolder.")
             .setPositiveButton("Choose SF2/SF3…") { _, _ ->
                 try {
-                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
-                    }, 29162)
+                    startActivityForResult(io.github.gretchycat.infiniselect.StorageAccess.openIntent(this, "infinimedia", "InfiniMedia", "*/*"), 29162)
                 } catch (_: Exception) {
                     Toast.makeText(this, "Cannot open file picker", Toast.LENGTH_SHORT).show()
                 }
@@ -3595,10 +3592,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             }
             .setNeutralButton("Browse") { _, _ ->
                 try {
-                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
-                    }, 29161)
+                    startActivityForResult(io.github.gretchycat.infiniselect.StorageAccess.openIntent(this, "infinimedia", "InfiniMedia", "*/*"), 29161)
                 } catch (error: Exception) {
                     Toast.makeText(this, "Cannot open file picker", Toast.LENGTH_SHORT).show()
                 }

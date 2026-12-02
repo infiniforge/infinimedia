@@ -19,7 +19,7 @@
     },
     "libinfiniselect": {
       "url": "https://github.com/infiniforge/libinfiniselect.git",
-      "commit": "accfe3008bec06987892269ec37a497ce09f0844"
+      "commit": "a6c8c72919a73c3cb5c13f6f70dae793a022a484"
     },
     "libinfinisound": {
       "url": "https://github.com/infiniforge/libinfinisound.git",
@@ -27,11 +27,11 @@
     },
     "libinfinistream": {
       "url": "https://github.com/infiniforge/libinfinistream.git",
-      "commit": "6a551a523f3161902b3a1f70902fd2a4ee49a6cd"
+      "commit": "9e16ddb854f0673f02a4a5714c395dd39943eb23"
     },
     "libinfiniui": {
       "url": "https://github.com/infiniforge/libinfiniui.git",
-      "commit": "45a4711d0b4d1c2ab75393ba6b4fb07a44c281de"
+      "commit": "86110badfd1d5cd94cf763810568676f5ae3204d"
     },
     "libinfinivideo": {
       "url": "https://github.com/infiniforge/libinfinivideo.git",

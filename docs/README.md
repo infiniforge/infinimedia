@@ -26,3 +26,5 @@ their reusable audio, video, and GPU effects APIs.
 - [InfiniForge ecosystem map](ECOSYSTEM.md) — generated overview; synchronized from the organization manifest.
 
 - [Playlist generation and directory handoff](TODO.md).
+
+- [File selection and storage gateway](storage-gateway.md).

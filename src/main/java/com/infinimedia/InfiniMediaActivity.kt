@@ -46,16 +46,16 @@ class InfiniMediaActivity : ViewerActivity() {
         val mime = only?.let { source?.type?.takeIf(String::isNotBlank) ?: mimeType(it, 0) }
         val directoryUri = source?.getStringExtra(FileSelectionContract.EXTRA_RESULT_DIRECTORY)
             ?.takeIf(String::isNotBlank)?.let(Uri::parse)
-            ?: only?.takeIf { mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR }
+            ?: only?.takeIf { mime == io.github.gretchycat.infiniselect.StorageAccess.DIRECTORY_MIME_TYPE }
         val isDirectory = directoryUri != null
         val playerIntent = when {
             directoryUri != null -> Intent(this, com.infinifolder.viewer.AudioPlayerActivity::class.java).apply {
                 setAction(Intent.ACTION_VIEW)
-                setDataAndType(directoryUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR)
+                setDataAndType(directoryUri, io.github.gretchycat.infiniselect.StorageAccess.DIRECTORY_MIME_TYPE)
                 val directoryName = source?.getStringExtra("displayName")
                     ?: source?.getStringExtra("extra_name") ?: displayName(directoryUri)
                 putExtra("displayName", directoryName)
-                putExtra("mimeType", android.provider.DocumentsContract.Document.MIME_TYPE_DIR)
+                putExtra("mimeType", io.github.gretchycat.infiniselect.StorageAccess.DIRECTORY_MIME_TYPE)
                 val directoryReference = source?.getStringExtra(FileSelectionContract.EXTRA_RESULT_DIRECTORY_REFERENCE)
                     ?: source?.getStringExtra(FileSelectionContract.EXTRA_RESULT_AUTHORITATIVE_URI)
                     ?: authoritativeReference(directoryUri, uris.indexOf(directoryUri).coerceAtLeast(0))
