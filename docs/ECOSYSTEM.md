@@ -1,22 +1,22 @@
 # InfiniForge ecosystem
 
-This file is generated from the authoritative [ecosystem manifest](https://github.com/infiniforge/.github/blob/main/ecosystem.json) (inventory checked 2026-11-19). Do not edit this copy; changes are synchronized from that repository through reviewable pull requests.
+This file is generated from the authoritative [ecosystem manifest](https://github.com/infiniforge/.github/blob/main/ecosystem.json) (inventory checked 2026-12-01). Do not edit this copy; changes are synchronized from that repository through reviewable pull requests.
 
 InfiniForge is a set of independently buildable and released Android applications and reusable library repositories. Each app owns its application identity, UI, lifecycle, settings, user data, permissions, and standalone build. Libraries provide reusable APIs and do not make one application depend on another.
 
 ## Component inventory
 
-The inventory contains 10 applications (7 with standalone builds and 3 planned placeholders), 13 shared libraries, and 1 canonical asset repository.
+The inventory contains 12 applications (9 with standalone builds and 3 planned placeholders), 17 shared libraries, and 1 canonical asset repository.
 
 ### Applications
 
 #### [infinifolder](https://github.com/infiniforge/infinifolder)
 
-**State:** active · **Build:** standalone app build · **Versions:** no published release verified; build declares `0.1.6`
+**State:** active · **Build:** standalone app build · **Versions:** no published release verified; build declares `0.1.16`
 
-**Purpose:** Android file manager and advanced storage companion. Owns the file manager UI and operations and composes libinfinicore, libinfinistore, and libinfinivault through its providers for local/SAF, remote, archive, and filesystem-image resources. It implements Android document/provider integration and remains optional to companion apps; shared backend code stays in the libraries. Supplies paged JSON directory listings and caller-scoped shortcut collection operations through the public selection relay, keeping storage permissions in Folder.
+**Purpose:** Android file manager and advanced storage companion. Owns the complete file manager UI, browser views, breadcrumbs, directory navigation, gestures, menus and artwork. The existing FolderBrowserController is hosted by floating windows and cross-app embedded sessions; InfiniSelect is the public gateway. Composes libinfinicore, libinfinistore and libinfinivault for local/SAF, remote, archive and filesystem-image storage. Provides grant-aware Android document/selection integration, non-UI JSON listings and caller-scoped shortcut collections. Storage permissions and credentials remain in Folder. Companion apps use libinfiniselect for selection and library-owned SAF fallback when Folder is absent. Archive navigation validates recognized archive filenames through the real parser even when compression signatures are unavailable. Pinned Vault fixes native archive initialization and optional 7z timestamps; RAR/Zstandard Android instrumentation execution remains pending. The existing directory relay accepts selected archive file URIs directly and preserves link/read-error metadata for non-UI clients.
 
-**Pinned source dependency closure:** [libinfinemesh](https://github.com/infiniforge/libinfinemesh), [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfinimeta](https://github.com/infiniforge/libinfinimeta), [libinfiniscribe](https://github.com/infiniforge/libinfiniscribe), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistore](https://github.com/infiniforge/libinfinistore), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfiniui](https://github.com/infiniforge/libinfiniui), [libinfinivault](https://github.com/infiniforge/libinfinivault), [libinfinivideo](https://github.com/infiniforge/libinfinivideo)
+**Pinned source dependency closure:** [libinfinemesh](https://github.com/infiniforge/libinfinemesh), [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfinimeta](https://github.com/infiniforge/libinfinimeta), [libinfiniscribe](https://github.com/infiniforge/libinfiniscribe), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistore](https://github.com/infiniforge/libinfinistore), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfiniui](https://github.com/infiniforge/libinfiniui), [libinfinivault](https://github.com/infiniforge/libinfinivault), [libinfinivideo](https://github.com/infiniforge/libinfinivideo)
 
 **Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infinifolder/blob/main/dependencies.lock.json)
 
@@ -28,9 +28,9 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **State:** active · **Build:** standalone app build · **Versions:** no published release verified; build declares `0.1.2`
 
-**Purpose:** Standalone Android audio, video, and image player. Owns playback UI and lifecycle, queues, playlists, player settings, casting, and media presentation. Reusable decoding and playback APIs belong to shared libraries. Local and SAF workflows remain available without Infinifolder.
+**Purpose:** Standalone Android audio, video, and image player. Owns playback UI and lifecycle, queues, playlists, player settings, casting, and media presentation. Reusable decoding and playback APIs belong to shared libraries. File workflows remain available without Infinifolder through libinfiniselect, which owns the SAF fallback.
 
-**Pinned source dependency closure:** [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniscribe](https://github.com/infiniforge/libinfiniscribe), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfiniui](https://github.com/infiniforge/libinfiniui), [libinfinivideo](https://github.com/infiniforge/libinfinivideo)
+**Pinned source dependency closure:** [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfinifx](https://github.com/infiniforge/libinfinifx), [libinfiniscribe](https://github.com/infiniforge/libinfiniscribe), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfiniui](https://github.com/infiniforge/libinfiniui), [libinfinivideo](https://github.com/infiniforge/libinfinivideo)
 
 **Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infinimedia/blob/main/dependencies.lock.json)
 
@@ -42,9 +42,9 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **State:** active · **Build:** standalone app build · **Versions:** no published release verified; build declares `0.1.1`
 
-**Purpose:** Standalone Android document viewer/editor and ebook reader; format coverage is incomplete. Owns document viewer and editing UI, navigation, and app state. Reusable document parsing and format backends belong to shared libraries. Local and SAF workflows remain available without Infinifolder.
+**Purpose:** Standalone Android document viewer/editor and ebook reader; format coverage is incomplete. Owns document viewer and editing UI, navigation, and app state. Reusable document parsing and format backends belong to shared libraries. File workflows remain available without Infinifolder through libinfiniselect, which owns the SAF fallback.
 
-**Pinned source dependency closure:** [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniscribe](https://github.com/infiniforge/libinfiniscribe), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfiniui](https://github.com/infiniforge/libinfiniui)
+**Pinned source dependency closure:** [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniscribe](https://github.com/infiniforge/libinfiniscribe), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfiniui](https://github.com/infiniforge/libinfiniui)
 
 **Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infiniscribe/blob/main/dependencies.lock.json)
 
@@ -56,29 +56,29 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **State:** active · **Build:** standalone app build · **Versions:** released `0.3.9`; build declares `0.3.9`; tag `v0.3.9`
 
-**Purpose:** Independent Android keyboard input method. Owns its IME service, keyboard UI, layouts, themes, settings, and user data. It shares InfiniForge branding only and does not use libinfiniselect or Infinifolder's storage backend.
+**Purpose:** Independent Android keyboard input method. Owns its IME service, keyboard UI, layouts, themes, settings, user data and app-owned DocumentsProvider. Uses libinfiniselect for file open/save, directory browsing and URI grants; Folder is optional, with SAF fallback owned exclusively by the library. The basic picker module preserves Android API 24 support.
 
-**Pinned source dependency closure:** None declared
+**Pinned source dependency closure:** [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinistream](https://github.com/infiniforge/libinfinistream)
 
-**Exact dependency pins:** Use the component's Gradle/package metadata; no ecosystem source lock is declared.
+**Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infinikey-ime/blob/main/dependencies.lock.json)
 
-**Optional/runtime integrations:** None recorded
+**Optional/runtime integrations:** [infinifolder](https://github.com/infiniforge/infinifolder)
 
 **Public API and architecture documentation:** [ARCHITECTURE.md](https://github.com/infiniforge/infinikey-ime/blob/main/docs/ARCHITECTURE.md), [LAYOUT_DESCRIPTOR_SPEC.md](https://github.com/infiniforge/infinikey-ime/blob/main/docs/LAYOUT_DESCRIPTOR_SPEC.md), [THEMING_SPEC.md](https://github.com/infiniforge/infinikey-ime/blob/main/docs/THEMING_SPEC.md), [WYSIWYG_EDITOR_SPEC.md](https://github.com/infiniforge/infinikey-ime/blob/main/docs/WYSIWYG_EDITOR_SPEC.md)
 
 #### [infinicanvas](https://github.com/infiniforge/infinicanvas)
 
-**State:** planned placeholder · **Build:** no build yet · **Versions:** no published release verified; not versioned yet
+**State:** active · **Build:** standalone app build · **Versions:** no published release verified; build declares `0.7.0`
 
-**Purpose:** Planned Android image editor. Placeholder only; no application source or standalone build is present. Future editing workflows and app-owned state belong here.
+**Purpose:** Standalone Android image editor. Owns image editing UI, selections, crop/scale, layers, indexed palettes, animation projects, undo/recovery and format-aware saving through pinned Canvas and InfiniSelect APIs. Format fidelity and device checks remain documented in the application; this inventory does not establish complete format coverage.
 
-**Pinned source dependency closure:** None declared
+**Pinned source dependency closure:** [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinistream](https://github.com/infiniforge/libinfinistream)
 
-**Exact dependency pins:** Use the component's Gradle/package metadata; no ecosystem source lock is declared.
+**Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infinicanvas/blob/main/dependencies.lock.json)
 
 **Optional/runtime integrations:** None recorded
 
-**Public API and architecture documentation:** None published yet
+**Public API and architecture documentation:** [APPLICATION.md](https://github.com/infiniforge/infinicanvas/blob/main/docs/APPLICATION.md), [architecture.md](https://github.com/infiniforge/infinicanvas/blob/main/docs/architecture.md), [validation.md](https://github.com/infiniforge/infinicanvas/blob/main/docs/validation.md)
 
 #### [infiniwave](https://github.com/infiniforge/infiniwave)
 
@@ -86,7 +86,7 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **Purpose:** Standalone Android multitrack audio editor and parameter-based sound-design workspace inspired by Audacity. Owns multitrack waveform editing, compact toolbars and navigable tool dialogs, selection deletion, anchored workspace pinch zoom across tracks, explicit single-track edit controls, chosen-channel split/recombine and mono mixing, continuous playback with live mute/solo, immutable projects and history, recovery, versioned JSON synthesis profiles and SAF exports. Uses libinfinisound for portable decoding and PCM effects (polarity, peak/DC normalization, filters and gating), and libinfinisynth for synthesis. Infinifolder remains optional. Recording, plugin effects, spectral denoising, automation and complete Audacity parity remain planned.
 
-**Pinned source dependency closure:** [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfinisynth](https://github.com/infiniforge/libinfinisynth)
+**Pinned source dependency closure:** [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfinisynth](https://github.com/infiniforge/libinfinisynth)
 
 **Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infiniwave/blob/main/dependencies.lock.json)
 
@@ -110,31 +110,31 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 #### [infinilaunch](https://github.com/infiniforge/infinilaunch)
 
-**State:** planned placeholder · **Build:** no build yet · **Versions:** no published release verified; not versioned yet
+**State:** active · **Build:** standalone app build · **Versions:** no published release verified; build declares `0.1.0`
 
-**Purpose:** Planned Android application launcher. Placeholder only; no application source or standalone build is present. Future package discovery and launch functions belong here and must use public Android APIs.
+**Purpose:** Android Home application with shared Programs directories and workspaces. Owns the Home entry point, workspace/widget layout and launch interactions. Uses InfiniFolder public provider contracts through InfiniSelect for Programs and dock directories; app and library builds remain independent. Wallpaper authoring and other unimplemented features remain planned as documented locally.
 
-**Pinned source dependency closure:** None declared
+**Pinned source dependency closure:** [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinistream](https://github.com/infiniforge/libinfinistream)
 
-**Exact dependency pins:** Use the component's Gradle/package metadata; no ecosystem source lock is declared.
+**Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infinilaunch/blob/main/dependencies.lock.json)
 
 **Optional/runtime integrations:** None recorded
 
-**Public API and architecture documentation:** None published yet
+**Public API and architecture documentation:** [APPLICATION.md](https://github.com/infiniforge/infinilaunch/blob/main/docs/APPLICATION.md), [architecture.md](https://github.com/infiniforge/infinilaunch/blob/main/docs/architecture.md), [programs.md](https://github.com/infiniforge/infinilaunch/blob/main/docs/programs.md), [home.md](https://github.com/infiniforge/infinilaunch/blob/main/docs/home.md)
 
 #### [infiniplay](https://github.com/infiniforge/infiniplay)
 
-**State:** active · **Build:** standalone app build · **Versions:** no published release verified; build declares `0.2.1`
+**State:** active · **Build:** standalone app build · **Versions:** no published release verified; build declares `0.5.7`
 
-**Purpose:** Standalone Android emulator frontend running Libretro cores inside the application. Owns the game library, controller layouts and USB input, session lifecycle, source imports, firmware launch gates and per-game saves. Compiled core bundle covers selected systems through the SNES era including Sega add-ons and Neo Geo; later systems are import-only profiles. Emulation remains in independently pinned third-party cores. Main UI embeds InfiniSelect with Recents/Favorites/Open, hamburger setup, automatic system dispatch and immediate View/Share launch. Shared .iflink collections live under internal storage/infini/play; native working copies and saves stay private. Declares no broad storage permissions: listings and shared collection writes go through the InfiniSelect/Folder relay; absent Folder, local app-private link collections and normal Android file selection remain available.
+**Purpose:** Standalone Android emulator frontend running Libretro cores inside the application. Owns the game library, controller layouts and USB input, session lifecycle, source imports, firmware launch gates and per-game saves. Compiled core bundle covers selected systems through the SNES era including Sega add-ons and Neo Geo, plus GBA, Neo Geo Pocket/Color, WonderSwan/Color and bundled N64/PlayStation/PSP/DS/3DS profiles. PSP core data ships with the app; 3DS requires decrypted content and GLES 3.2. gpSP and melonDS remain import-only alternatives. Emulation remains in independently pinned third-party cores. Main UI embeds InfiniSelect with Recents/Favorites/Open, hamburger setup, automatic system dispatch and immediate View/Share launch. Shared .iflink collections live under internal storage/infini/play; native working copies and saves stay private. Declares no broad storage permissions: listings and shared collection writes go through the InfiniSelect/Folder relay; absent Folder, local app-private link collections and normal Android file selection remain available. Stereo-capable Virtual Boy, Master System and NES sessions use libinfinifx for a flat-default output-mode slider, anaglyph/parallel/cross-eye/Cardboard conversion and tilt viewing; app-owned generated source adapters expose shutter signals. Per-game touch light-gun selection supports Master System Light Phaser, NES Zapper, Genesis Menacer/Justifier and SNES Super Scope/Justifier with tap/drag aiming and core cursors. Auto is the default for unset per-game selections, reusing bundled core ROM detection plus known SNES identifiers; unknown games use controllers and explicit overrides remain authoritative. Manual gun support and the Auto workflow are user-confirmed; individual game/region coverage is not exhaustive. Version 0.5.0 bundles 25 source-built cores, adding Jaguar cartridges (Virtual Jaguar), 3DO (Opera with open-source opera-boot), Saturn (Beetle Saturn; user-selected region BIOS files) and CHIP-8/Super-CHIP/XO-CHIP profiles (JAXE). New profiles remain awaiting real-game/device validation; further CHIP dialects are roadmap entries. Master System exposes per-game Yamaha YM2413 FM Auto/On/Off options through the bundled core, applied at next launch; generated FM-tone synthesis tests pass, with game/device audio acceptance pending. Imports the first playable archive member in stable filename order with CUE/M3U companions through InfiniSelect directory/entry APIs, normalizes supported single-session Nero NRG CDs to BIN/CUE, and retains encoded CD tracks for native WAV/Vorbis playback or Sound-owned positional PCM views. Folder owns archive cataloging/decompression behind InfiniSelect; Play opens only selected entries. InfiniSelect-negotiated seekable sources feed positional NRG readers; source media remains read-only and local emulator paths remain private. Debug sharing is available during loading, after errors and from the library/pause menu; bounded reports include disc layouts, firmware hashes, source-access progress, memory/disk data and persistent core messages. Saturn/PCE CD disable full-disc RAM caching, and private short aliases adapt legacy core path limits. Play bounds active streamed-audio decoders; no complete PCM transcode occurs during import. A shared data-first CD queue covers Sega CD, PCE CD, Saturn, PlayStation and 3DO: accurate layouts precede launch, pending audio emits explicit temporary silence with a track notice, and a generic theme-ready activity indicator reports reads/materialization. Relative cached aliases and bounded in-place repair preserve relocated media and saves.
 
-**Pinned source dependency closure:** [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinistream](https://github.com/infiniforge/libinfinistream)
+**Pinned source dependency closure:** [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfinifx](https://github.com/infiniforge/libinfinifx), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistore](https://github.com/infiniforge/libinfinistore), [libinfinistream](https://github.com/infiniforge/libinfinistream), [libinfinivault](https://github.com/infiniforge/libinfinivault)
 
 **Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infiniplay/blob/main/dependencies.lock.json)
 
 **Optional/runtime integrations:** [infinifolder](https://github.com/infiniforge/infinifolder)
 
-**Public API and architecture documentation:** [APPLICATION.md](https://github.com/infiniforge/infiniplay/blob/main/docs/APPLICATION.md), [systems.md](https://github.com/infiniforge/infiniplay/blob/main/docs/systems.md), [architecture.md](https://github.com/infiniforge/infiniplay/blob/main/docs/architecture.md), [storage.md](https://github.com/infiniforge/infiniplay/blob/main/docs/storage.md), [validation.md](https://github.com/infiniforge/infiniplay/blob/main/docs/validation.md), [third-party.md](https://github.com/infiniforge/infiniplay/blob/main/docs/third-party.md), [browser.md](https://github.com/infiniforge/infiniplay/blob/main/docs/browser.md)
+**Public API and architecture documentation:** [APPLICATION.md](https://github.com/infiniforge/infiniplay/blob/main/docs/APPLICATION.md), [systems.md](https://github.com/infiniforge/infiniplay/blob/main/docs/systems.md), [architecture.md](https://github.com/infiniforge/infiniplay/blob/main/docs/architecture.md), [storage.md](https://github.com/infiniforge/infiniplay/blob/main/docs/storage.md), [validation.md](https://github.com/infiniforge/infiniplay/blob/main/docs/validation.md), [third-party.md](https://github.com/infiniforge/infiniplay/blob/main/docs/third-party.md), [browser.md](https://github.com/infiniforge/infiniplay/blob/main/docs/browser.md), [stereo.md](https://github.com/infiniforge/infiniplay/blob/main/docs/stereo.md), [lightguns.md](https://github.com/infiniforge/infiniplay/blob/main/docs/lightguns.md), [master-system-fm.md](https://github.com/infiniforge/infiniplay/blob/main/docs/master-system-fm.md), [media-import.md](https://github.com/infiniforge/infiniplay/blob/main/docs/media-import.md), [debugging.md](https://github.com/infiniforge/infiniplay/blob/main/docs/debugging.md), [cd-loading.md](https://github.com/infiniforge/infiniplay/blob/main/docs/cd-loading.md)
 
 #### [infinimesh](https://github.com/infiniforge/infinimesh)
 
@@ -142,13 +142,41 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **Purpose:** Standalone read-only Android 3D model and G-code viewer. Owns read-only model presentation, viewer controls, G-code playback clock, lifecycle and app preferences. Uses libinfiniselect for file selection, grant-aware reads and durable source resolution; shared mesh parsing and rendering belong to libinfinemesh. No editing, slicing or printer control.
 
-**Pinned source dependency closure:** [libinfinemesh](https://github.com/infiniforge/libinfinemesh), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinistream](https://github.com/infiniforge/libinfinistream)
+**Pinned source dependency closure:** [libinfinemesh](https://github.com/infiniforge/libinfinemesh), [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinistream](https://github.com/infiniforge/libinfinistream)
 
 **Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/infinimesh/blob/main/dependencies.lock.json)
 
 **Optional/runtime integrations:** [infinifolder](https://github.com/infiniforge/infinifolder)
 
 **Public API and architecture documentation:** [APPLICATION.md](https://github.com/infiniforge/infinimesh/blob/main/docs/APPLICATION.md), [architecture.md](https://github.com/infiniforge/infinimesh/blob/main/docs/architecture.md)
+
+#### [infiniskin](https://github.com/infiniforge/infiniskin)
+
+**State:** planned placeholder · **Build:** no build yet · **Versions:** no published release verified; not versioned yet
+
+**Purpose:** Planned Android application for creating, editing, and previewing InfiniForge themes. Theme authoring UI, previews, editable theme documents, and import/export workflows. Shared theme parsing, rendering, and consumer APIs remain in their owning libraries (currently libinfiniui). Canonical icon sources remain in infini-icon-theme. Documentation scaffold only; no source modules or build yet.
+
+**Pinned source dependency closure:** None declared
+
+**Exact dependency pins:** Use the component's Gradle/package metadata; no ecosystem source lock is declared.
+
+**Optional/runtime integrations:** None recorded
+
+**Public API and architecture documentation:** [README.md](https://github.com/infiniforge/infiniskin/blob/main/README.md), [architecture.md](https://github.com/infiniforge/infiniskin/blob/main/docs/architecture.md), [framework.md](https://github.com/infiniforge/infiniskin/blob/main/docs/framework.md)
+
+#### [infinistep](https://github.com/infiniforge/infinistep)
+
+**State:** planned placeholder · **Build:** no build yet · **Versions:** no published release verified; not versioned yet
+
+**Purpose:** Gesture-invoked accessory interface with launchers and dock apps. Planned Window Maker / NeXTSTEP style interface shown while other applications run. Owns accessory interface and lifecycle; InfiniLaunch retains the Home role. Documentation scaffold only; gesture, window mechanism, permissions, dock capabilities and build remain undecided.
+
+**Pinned source dependency closure:** None declared
+
+**Exact dependency pins:** Use the component's Gradle/package metadata; no ecosystem source lock is declared.
+
+**Optional/runtime integrations:** None recorded
+
+**Public API and architecture documentation:** [README.md](https://github.com/infiniforge/infinistep/blob/main/README.md), [architecture.md](https://github.com/infiniforge/infinistep/blob/main/docs/architecture.md), [framework.md](https://github.com/infiniforge/infinistep/blob/main/docs/framework.md)
 
 ### Shared libraries
 
@@ -168,7 +196,7 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 #### [libinfinicore](https://github.com/infiniforge/libinfinicore)
 
-**State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.1.0`
+**State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.1.1`
 
 **Purpose:** Provider-neutral resource contracts and Android local/SAF support. Owns resource identities, capability/error types, stream and block adapters, guarded content replacement and recovery, disk cache, diagnostics, MIME identification, transfer coordination, and Android local/SAF adapters. It does not own remote clients, mounted filesystems, or app UI.
 
@@ -210,11 +238,11 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 #### [libinfiniselect](https://github.com/infiniforge/libinfiniselect)
 
-**State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.1.2`
+**State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.2.7`
 
-**Purpose:** Reusable Android file open/save selection and resource-resolution client APIs. Owns the optional InfiniFolder picker integration, Android SAF fallback, grant-aware result parsing, distinction between authoritative resource references and current access URIs, and relative playlist resource resolution. It does not depend on the Infinifolder application. Owns the reusable embedded browser View for local/SAF and optional InfiniFolder sources, persistent list/icon and breadcrumb preferences, and interoperable bounded .iflink serialization and identity deduplication. Caller-defined file action hooks render long-press options in embedded and updated floating single-file selectors; callers perform the selected action. Adds paged JSON directory listing and verified-caller scoped shortcut collection RPC requests; Folder owns shared-storage access so clients need no broad storage permissions. Optional preferredViewMode selects initial LIST/ICON in embedded and floating browsers. Playlist generation migration to InfiniMedia is deferred.
+**Purpose:** Reusable Android file open/save selection and resource-resolution client APIs. Owns application-facing file open/save, directory selection, document access and URI grant handling. Prefers InfiniFolder whenever installed; Android SAF is a library-owned fallback only when Folder is absent. Installed-Folder failures surface retry/cancel instead of silently changing providers. The API-24 select-android module provides selection, Save As and unsaved-change dialogs; the optional API-26 select-storage module composes guarded replacement/recovery through libinfinicore. EmbeddedFileBrowser is a SurfaceControlViewHost gateway to the complete Folder-owned browser; it implements no file views, breadcrumbs or directory navigation. Also provides .iflink serialization, scoped shortcut collections and paged JSON directory listing requests. Folder owns advanced storage and the entire browser. Container traversal and entry reads use the existing listing/resolution APIs; clients do not parse/decompress outer archives. Optional link/read-error fields retain storage safety metadata.
 
-**Pinned source dependency closure:** None declared
+**Pinned source dependency closure:** [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfinistream](https://github.com/infiniforge/libinfinistream)
 
 **Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/libinfiniselect/blob/main/dependencies.lock.json)
 
@@ -226,7 +254,7 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.2.1`
 
-**Purpose:** Reusable audio parsing, decoding, synthesis, metadata, playlists, and signal processing. Owns shared audio processing and PCM APIs, portable decoders and synthesis, Android media adapters, and audio capability discovery. Consuming applications own playback UI, queues, and app state. Portable PcmEffects exposes immutable selection polarity/normalization, low/high-pass and notch filtering, and linked noise gating; hosts own editing/history/selection UI.
+**Purpose:** Reusable audio parsing, decoding, synthesis, metadata, playlists, and signal processing. Owns shared audio processing and PCM APIs, portable decoders and synthesis, Android media adapters, and audio capability discovery. Consuming applications own playback UI, queues, and app state. Portable PcmEffects exposes immutable selection polarity/normalization, low/high-pass and notch filtering, and linked noise gating; hosts own editing/history/selection UI. CdAudio prepares installed-decoder inputs as bounded 44.1 kHz stereo 16-bit PCM WAVE with CD-sector padding and random header writes; consumers own descriptors, publication and whole-media budgets. CdAudio.open exposes sector-padded positional CD PCM with decoder seeking and measured/cached exact lengths when necessary; nativeFileType identifies native CD-compatible WAVE/Vorbis. Android AudioPcmDescriptor projects caller-owned PCM as a read-only seekable file descriptor. Apps own sessions and cache lifetime; source selection remains in InfiniSelect. CdAudio.waveHeader supplies validated canonical headers for exact sector-padded timelines without decoding samples.
 
 **Pinned source dependency closure:** [libinfinistream](https://github.com/infiniforge/libinfinistream)
 
@@ -238,7 +266,7 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 #### [libinfinistore](https://github.com/infiniforge/libinfinistore)
 
-**State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.1.0`
+**State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.1.1`
 
 **Purpose:** Storage providers and remote/backend resource access. Owns local/remote storage backend implementations and provider integration, including network clients and storage protocol adapters. Shared resource primitives belong to libinfinicore; archive and filesystem-image handling belongs to libinfinivault.
 
@@ -270,7 +298,7 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **Purpose:** Shared Android viewer UI, themes, source adaptation, and common dialogs. Owns common UI and viewer dispatch, shared image viewer composition, theme/icon handling, external-editor handoff, diagnostics, and cache/recovery dialogs. Application screens and decoding implementations remain in their owners.
 
-**Pinned source dependency closure:** [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniscribe](https://github.com/infiniforge/libinfiniscribe), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinistream](https://github.com/infiniforge/libinfinistream)
+**Pinned source dependency closure:** [libinfinibug](https://github.com/infiniforge/libinfinibug), [libinfinicanvas](https://github.com/infiniforge/libinfinicanvas), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfiniscribe](https://github.com/infiniforge/libinfiniscribe), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinistream](https://github.com/infiniforge/libinfinistream)
 
 **Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/libinfiniui/blob/main/dependencies.lock.json)
 
@@ -282,7 +310,7 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.1.0`
 
-**Purpose:** Archive and filesystem-image readers, writers, and mounted resource providers. Owns container parsing and writes, nested image filesystems, archive entry sources, compression, mutation batches, and native filesystem integration. It consumes storage/stream APIs and does not own the host app's cache policy or UI.
+**Purpose:** Archive and filesystem-image readers, writers, and mounted resource providers. Owns container parsing and writes, nested image filesystems, archive entry sources, compression, mutation batches, and native filesystem integration. It consumes storage/stream APIs and does not own the host app's cache policy or UI. Portable disc-core owns bounded single-session Nero NRG CD inspection/normalization with caller-owned positional Source input. Android archive import APIs catalog without expanding every native payload and enforce selected-entry extraction byte budgets; host cache/selection policy stays outside the library.
 
 **Pinned source dependency closure:** [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfinisound](https://github.com/infiniforge/libinfinisound), [libinfinistore](https://github.com/infiniforge/libinfinistore), [libinfinistream](https://github.com/infiniforge/libinfinistream)
 
@@ -334,6 +362,62 @@ The inventory contains 10 applications (7 with standalone builds and 3 planned p
 
 **Public API and architecture documentation:** [API.md](https://github.com/infiniforge/libinfinisynth/blob/main/docs/API.md), [THIRD_PARTY.md](https://github.com/infiniforge/libinfinisynth/blob/main/docs/THIRD_PARTY.md)
 
+#### [libinfinibrain](https://github.com/infiniforge/libinfinibrain)
+
+**State:** planned placeholder · **Build:** no build yet · **Versions:** no published release verified; not versioned yet
+
+**Purpose:** Reusable AI integration for InfiniForge applications. Provider-neutral AI requests, responses, capability reporting, cancellation, and adapters for explicitly configured AI backends. Speech recognition and speech synthesis belong in libinfinigab; application UI and workflows stay in the host app. Documentation scaffold only; no source modules or build yet.
+
+**Pinned source dependency closure:** None declared
+
+**Exact dependency pins:** Use the component's Gradle/package metadata; no ecosystem source lock is declared.
+
+**Optional/runtime integrations:** None recorded
+
+**Public API and architecture documentation:** [README.md](https://github.com/infiniforge/libinfinibrain/blob/main/README.md), [architecture.md](https://github.com/infiniforge/libinfinibrain/blob/main/docs/architecture.md), [framework.md](https://github.com/infiniforge/libinfinibrain/blob/main/docs/framework.md)
+
+#### [libinfinigab](https://github.com/infiniforge/libinfinigab)
+
+**State:** planned placeholder · **Build:** no build yet · **Versions:** no published release verified; not versioned yet
+
+**Purpose:** Reusable speech-to-text and text-to-speech integration for InfiniForge applications. Speech recognition/transcription and speech synthesis contracts, engine adapters, capability reporting, cancellation, and audio handoff. General AI provider integration belongs in libinfinibrain; app permissions, controls, and user-facing speech workflows stay in the host app. Documentation scaffold only; no source modules or build yet.
+
+**Pinned source dependency closure:** None declared
+
+**Exact dependency pins:** Use the component's Gradle/package metadata; no ecosystem source lock is declared.
+
+**Optional/runtime integrations:** None recorded
+
+**Public API and architecture documentation:** [README.md](https://github.com/infiniforge/libinfinigab/blob/main/README.md), [architecture.md](https://github.com/infiniforge/libinfinigab/blob/main/docs/architecture.md), [framework.md](https://github.com/infiniforge/libinfinigab/blob/main/docs/framework.md)
+
+#### [libinfinifx](https://github.com/infiniforge/libinfinifx)
+
+**State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.1.0`
+
+**Purpose:** Reusable Android GLES image effects, simulations, and texture compositing. Owns a standalone GLES 3.0 graph/effect API, pooled RGBA8 render targets, versioned preset JSON, compositing, and per-node visual effect state. Built-ins include pass-through, CRT/LCD, album-art rotozoom, kaleidoscope, analytic water refraction, heat ripple, fire generation, and alpha/add blending. Host applications own input/output textures, EGL lifecycle, media clocks, audio analysis, file formats, display layout, and UI. Effects do not share mutable simulation fields. The Infinimedia host adapter is app-owned; the library has no application source dependency or published artifact.
+
+**Pinned source dependency closure:** None declared
+
+**Exact dependency pins:** Use the component's Gradle/package metadata; no ecosystem source lock is declared.
+
+**Optional/runtime integrations:** [infinimedia](https://github.com/infiniforge/infinimedia)
+
+**Public API and architecture documentation:** [README.md](https://github.com/infiniforge/libinfinifx/blob/main/README.md), [api.md](https://github.com/infiniforge/libinfinifx/blob/main/docs/api.md), [architecture.md](https://github.com/infiniforge/libinfinifx/blob/main/docs/architecture.md), [effects.md](https://github.com/infiniforge/libinfinifx/blob/main/docs/effects.md), [integration.md](https://github.com/infiniforge/libinfinifx/blob/main/docs/integration.md)
+
+#### [libinfinibug](https://github.com/infiniforge/libinfinibug)
+
+**State:** active · **Build:** standalone library build · **Versions:** no published release verified; build declares `0.1.0`
+
+**Purpose:** Shared debug screenshot, diagnostic log and directory export actions. Owns debug-only buttons, long-press directory selection, report notes, attachment choices, own-window capture, bounded diagnostics, directory export and ZIP sharing. Uses libinfiniselect for storage. No GitHub authorization or automatic submission. Applications supply domain-specific diagnostic sources. Release builds retain a no-op API.
+
+**Pinned source dependency closure:** [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [libinfinicore](https://github.com/infiniforge/libinfinicore), [libinfinistream](https://github.com/infiniforge/libinfinistream)
+
+**Exact dependency pins:** [dependencies.lock.json](https://github.com/infiniforge/libinfinibug/blob/main/dependencies.lock.json)
+
+**Optional/runtime integrations:** None recorded
+
+**Public API and architecture documentation:** [README.md](https://github.com/infiniforge/libinfinibug/blob/main/README.md), [integration.md](https://github.com/infiniforge/libinfinibug/blob/main/docs/integration.md), [architecture.md](https://github.com/infiniforge/libinfinibug/blob/main/docs/architecture.md), [validation.md](https://github.com/infiniforge/libinfinibug/blob/main/docs/validation.md)
+
 ### Canonical assets
 
 #### [infini-icon-theme](https://github.com/infiniforge/infini-icon-theme)
@@ -374,11 +458,11 @@ The protocol versions below describe the current codebase. `null` means no Infin
 **ID:** `android-saf` · **Protocol version:** `null` (platform-defined; no InfiniForge protocol version or negotiation is implemented) · **Implemented by:** [infinifolder](https://github.com/infiniforge/infinifolder), [infinikey-ime](https://github.com/infiniforge/infinikey-ime), [libinfiniselect](https://github.com/infiniforge/libinfiniselect), [infinimesh](https://github.com/infiniforge/infinimesh), [infiniwave](https://github.com/infiniforge/infiniwave)
 
 - **Resource identity:** A provider's document or tree content URI is opaque. Preserve the URI and Android grants; do not decode document IDs or assume they are filesystem paths.
-- **Request:** Clients use Android DocumentsContract/ContentResolver and ACTION_OPEN_DOCUMENT, ACTION_OPEN_DOCUMENT_TREE, or ACTION_CREATE_DOCUMENT. Requested read/write access is expressed through Android URI permission flags.
+- **Request:** Applications use libinfiniselect public APIs for open/save, directory selection, document access and URI grants. Only the library launches SAF client intents. App-owned DocumentsProvider implementations continue publishing the standard Android contract; Folder provider-root authorization also delegates to the library.
 - **Response:** The selected provider returns document/tree URIs and only the permissions it grants. Operations include root/document listing, metadata queries, document reads, and provider-supported writes.
 - **Errors:** Android provider and permission failures are surfaced through framework exceptions/results. Lack of a provider or denied grants must be handled by the caller.
 - **Compatibility:** This is the Android platform contract. Infinifolder exposes com.infinifolder.documents; Infinikey exposes its own provider for Infinikey-owned layout/theme data. Those providers do not share storage or private data.
-- **Fallback:** libinfiniselect uses Android SAF when the optional Infinifolder picker/provider cannot be used. Each application retains its own local/SAF workflow.
+- **Fallback:** libinfiniselect uses Android SAF only when the optional InfiniFolder app is absent. Installed-Folder failures remain explicit errors with retry/cancel.
 - **Negotiation:** No InfiniForge-specific version negotiation exists. Check provider availability and actual grants/capabilities at operation time.
 
 ### libinfiniselect open/save Activity contract
@@ -390,8 +474,8 @@ The protocol versions below describe the current codebase. `null` means no Infin
 - **Response:** Activity results include selected content URI(s), names/MIME/size, and authoritative reference(s) in separate fields. RESULT_SELECTED is 1, RESULT_CANCELLED is 0, and RESULT_FALLBACK is -1; grants are carried by Android flags/ClipData only for access URIs. Multi-item selection can return a generated JSPF document and per-item references.
 - **Errors:** Cancellation is distinct from fallback. Fallback results may include EXTRA_FALLBACK_TO_SOURCES and EXTRA_FAILURE_MESSAGE. Source resolution APIs return null when callers choose nullable methods, or throw SourceResolutionException with provider details from strict methods.
 - **Compatibility:** The constants and request/result model live in libinfiniselect's FileSelectionContract. No explicit protocol version or range is present. Exact library revisions in consumers' source locks do not by themselves determine runtime interoperability.
-- **Fallback:** When the optional Infinifolder selector is absent/unavailable, the library offers Android SAF and app-local source choices. Save requests fall back to ACTION_CREATE_DOCUMENT.
-- **Negotiation:** None. Consumers should check provider/app availability, preserve URI grants, and retain local/SAF handling.
+- **Fallback:** Only when the optional InfiniFolder selector is absent, libinfiniselect offers Android SAF. Save As uses its ACTION_CREATE_DOCUMENT fallback internally. Applications do not launch fallback intents themselves.
+- **Negotiation:** None. Consumers use the library for availability checks, URI grant handling and fallback routing.
 
 ### Infinifolder resource-resolution ContentProvider calls
 

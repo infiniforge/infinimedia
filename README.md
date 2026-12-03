@@ -322,3 +322,5 @@ node in the graph. `ANDROID_HOME="$HOME/android-sdk" ./gradlew
 --max-workers=1 --console=plain` assembled `InfiniMedia-debug.apk`. `adb devices
 -l` showed no connected device, so touch layout and visual behavior are not
 verified on device.
+
+Debug builds share [standard screenshot/log export actions](docs/debug-actions.md).

@@ -36,6 +36,7 @@ android {
 }
 
 dependencies {
+    implementation("org.infiniforge.libinfinibug:bug-android:0.1.0")
     // Spotify distributes App Remote as an AAR, so the app packages it while the
     // optional provider compiles against the official classes.jar artifact.
     implementation(files("modules/spotify-companion/libs/spotify-app-remote-release-0.8.0.aar"))

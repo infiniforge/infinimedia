@@ -31,11 +31,15 @@
     },
     "libinfiniui": {
       "url": "https://github.com/infiniforge/libinfiniui.git",
-      "commit": "86110badfd1d5cd94cf763810568676f5ae3204d"
+      "commit": "70ee958c736f08260c05546a66e61a95018b359c"
     },
     "libinfinivideo": {
       "url": "https://github.com/infiniforge/libinfinivideo.git",
       "commit": "22d234fd3c525b6d920ff3072f428ca7d2897d0e"
+    },
+    "libinfinibug": {
+      "url": "https://github.com/infiniforge/libinfinibug.git",
+      "commit": "fddca6b5cb31ed4456d05efecfa5643724f8b770"
     }
   }
 }

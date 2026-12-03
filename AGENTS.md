@@ -37,3 +37,6 @@ InfiniMedia is Infiniforge's standalone media player for audio, video, and image
 - `docs/storage.md` — public API and architecture documentation; read before changing interfaces or behavior.
 - `docs/audio-formats.md` — public API and architecture documentation; read before changing interfaces or behavior.
 - `docs/video-formats.md` — public API and architecture documentation; read before changing interfaces or behavior.
+Use the pinned libinfinibug public API for debug buttons, screenshots, report notes
+and export; see docs/debug-actions.md and libraries/libinfinibug/docs/integration.md.
+Do not add separate debug sharing, pickers, capture or GitHub authorization code.

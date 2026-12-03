@@ -37,3 +37,5 @@ include(":viewer-video")
 project(":viewer-video").projectDir = file("modules/viewer-video")
 include(":spotify-companion")
 project(":spotify-companion").projectDir = file("modules/spotify-companion")
+
+includeBuild("libraries/libinfinibug")

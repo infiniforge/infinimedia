@@ -28,3 +28,5 @@ their reusable audio, video, and GPU effects APIs.
 - [Playlist generation and directory handoff](TODO.md).
 
 - [File selection and storage gateway](storage-gateway.md).
+
+- [Shared debug actions](debug-actions.md): supplied button, long-press destination and report export.
