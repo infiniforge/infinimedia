@@ -13,3 +13,8 @@ before adding a debug action or diagnostic contributor. Keep application-specifi
 state collection here; reuse the shared public API for capture and export. The
 library stores its debug-only draft/cache and destination grant inside this host.
 Device capture, picker grants and export still require on-device verification.
+
+Writable directory results and durable access are validated by InfiniSelect inside
+libinfinibug, including provider ownership and directory-create capabilities.
+Do not add app-owned grant-flag checks or alternative pickers. Provider checks run
+on the library worker; actual grants and exported files still need device acceptance.
