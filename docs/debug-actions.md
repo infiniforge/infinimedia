@@ -18,3 +18,6 @@ Writable directory results and durable access are validated by InfiniSelect insi
 libinfinibug, including provider ownership and directory-create capabilities.
 Do not add app-owned grant-flag checks or alternative pickers. Provider checks run
 on the library worker; actual grants and exported files still need device acceptance.
+
+The pinned InfiniSelect also closes hidden embedded browser sessions and reconnects
+on visibility restoration, avoiding cached-client accessibility Binder traffic.
