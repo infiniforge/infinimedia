@@ -7,10 +7,6 @@ import android.content.ClipData
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.LinearGradient
-import android.graphics.Paint
-import android.graphics.Shader
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -51,6 +47,7 @@ import com.infinifolder.theme.AppThemeId
 import com.infinifolder.theme.ThemeChangeListener
 import com.infinifolder.theme.ThemeColors
 import com.infinifolder.theme.ThemeManager
+import com.infinifolder.viewer.audio.R
 import com.infinimedia.spotify.SpotifyWorkspaceActivity
 import io.github.gretchycat.infinistream.ContentType
 import io.github.gretchycat.infinistream.Operations
@@ -139,6 +136,9 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     private var fullscreenVideoHost: FrameLayout? = null
     private var preFullscreenVisibility: Map<View, Int> = emptyMap()
     private var preFullscreenSystemUiVisibility: Int? = null
+    private var fullscreenBlackBackdropActive = false
+    private var fullscreenRootBackground: Drawable? = null
+    private var fullscreenArtCardBackground: Drawable? = null
     private lateinit var topInsetArea: View
     private var titleMenuHitTarget: View? = null
     private var titleMenuHitHost: FrameLayout? = null
@@ -153,18 +153,24 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     private lateinit var artCard: FrameLayout
     private lateinit var albumArtView: ImageView
     private lateinit var fxArtworkView: FxArtworkView
+    private lateinit var castTvIndicator: ImageView
     private val fxPipeline = FxEffectPipeline()
-    private val fxFallbackArtwork: Bitmap by lazy(LazyThreadSafetyMode.NONE) { createFxFallbackArtwork() }
+    private val onsetDiagnostics = OnsetDiagnostics()
+    private lateinit var onsetDiagnosticView: OnsetDiagnosticView
+    private val onsetSettings by lazy { getSharedPreferences("onset_diagnostics", MODE_PRIVATE) }
+    private val fxPresetStore by lazy { FxPipelinePresetStore(this, fxPipeline) }
+    private var fxPipelineDialog: android.app.AlertDialog? = null
+    private var lastFxPresetPlayback: Pair<AudioPlayerService, Long>? = null
     private lateinit var fullscreenVideoButton: TextView
     private var fullscreenVideoControls: LinearLayout? = null
     private var fullscreenPlayPauseControl: TextView? = null
     private lateinit var ansiTerminalView: AnsiTerminalView
     private lateinit var visualPaneMetadata: LinearLayout
+    private lateinit var visualPaneAlbumArt: ImageView
+    private lateinit var visualPaneTextColumn: LinearLayout
     private lateinit var visualPaneTitleText: TextView
     private lateinit var visualPaneDetailsText: TextView
     private lateinit var visualFxEditorOverlayButton: TextView
-    private lateinit var visualPaneVisualizerView: VisualizerView
-    private var fxRenderAvailable = false
     private lateinit var visualizerView: VisualizerView
     private lateinit var trackTitleText: TextView
     private lateinit var trackArtistText: TextView
@@ -220,6 +226,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     private lateinit var dockedTrackArtist: TextView
     private lateinit var dockedTrackDetails: TextView
     private lateinit var dockedDiagnosticsBtn: Button
+    private lateinit var dockedClearBtn: Button
     private var dockedCastBtn: Button? = null
     private var pendingPlaylistInsertion = PlaylistInsertion.END
     private var selectedPlaylistIndex = -1
@@ -250,8 +257,33 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     private var winampEqualizerWindowOpen = false
     private var visualVideoPlayback: VideoSurfacePlayback? = null
     private var visualVideoInput: VideoPlaybackInput? = null
+    private var requestedCastVideo: Pair<Uri, Pair<Long, Boolean>>? = null
+    private var pendingLocalVideoPlayback: Pair<Long, Boolean>? = null
+    private val castLocalVideo = object : CastManager.LocalVideo {
+        override fun pauseForCast(): Pair<Long, Boolean> {
+            val playback = visualVideoPlayback
+            val state = pendingLocalVideoPlayback ?: if (playback != null) {
+                playback.positionMs to playback.isPlayRequested
+            } else 0L to true
+            pendingLocalVideoPlayback = null
+            if (visualVideoInput != null) playback?.pause()
+            return state
+        }
+
+        override fun resumeFromCast(positionMs: Long, playing: Boolean) {
+            val track = AudioPlayerService.currentService?.currentTrack
+                ?.takeIf { it.mediaKind == PlaylistMediaKind.VIDEO } ?: return
+            val playback = visualVideoPlayback
+            if (playback != null && visualVideoInput != null) {
+                playback.view.visibility = View.VISIBLE
+                playback.seekTo(positionMs)
+                if (playing) playback.play() else playback.pause()
+            } else {
+                loadPlaylistVideo(track, visualLoadGeneration.get(), positionMs, playing)
+            }
+        }
+    }
     private var visualVideoPlaying = false
-    private var visualVideoWasPlayingBeforePause = false
     private var activeVisualTrackKey: String? = null
     private val visualLoadGeneration = java.util.concurrent.atomic.AtomicLong()
     private val visualImageAdvanceHandler = Handler(Looper.getMainLooper())
@@ -276,6 +308,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     private var isShowingAnsiOverlay = false
     private var isPlayerResumed = false
     private val visualizerBands = FloatArray(16)
+    private val visualizerWaveform = FloatArray(128)
     private var progressFramePosted = false
     private val progressFrameCallback = Choreographer.FrameCallback {
         progressFramePosted = false
@@ -447,6 +480,8 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
 
         AudioPlayerService.addListener(this)
         ThemeManager.addListener(this)
+        CastManager.localVideo = castLocalVideo
+        CastManager.updateVisualization(fxPipeline.snapshot())
         CastManager.addListener(this)
 
         handleIntent(intent)
@@ -469,15 +504,15 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             if (::dockedEqualizerView.isInitialized) dockedEqualizerView.invalidate()
         }
         applyTheme(ThemeManager.getAudioPlayerTheme(this))
-        if (::fxArtworkView.isInitialized) fxArtworkView.onResume()
-        if (visualVideoWasPlayingBeforePause && AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO) {
-            visualVideoPlayback?.play()
+        updateCastVisualPane()
+        if (::fxArtworkView.isInitialized) {
+            fxArtworkView.updateDisplayLead()
+            fxArtworkView.onResume()
         }
         if (AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.IMAGE) {
             (albumArtView.drawable as? android.graphics.drawable.Animatable)?.start()
             visualImagePlayback?.play()
         }
-        visualVideoWasPlayingBeforePause = false
         updateCastButtonState()
         AudioPlayerService.currentService?.let {
             updateVisualizerCapture(it.audioSessionId)
@@ -492,8 +527,6 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     override fun onPause() {
         skinAnimationHost?.close(); skinAnimationHost = null
         isPlayerResumed = false
-        visualVideoWasPlayingBeforePause = visualVideoPlayback?.isPlaying == true
-        if (visualVideoWasPlayingBeforePause) visualVideoPlayback?.pause()
         (albumArtView.drawable as? android.graphics.drawable.Animatable)?.stop()
         visualImagePlayback?.pause()
         if (::ansiTerminalView.isInitialized) ansiTerminalView.setPlaying(false)
@@ -506,30 +539,25 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             fxArtworkView.onPause()
         }
         if (::visualizerView.isInitialized) visualizerView.updateData(FloatArray(16))
-        if (::visualPaneVisualizerView.isInitialized) {
-            visualPaneVisualizerView.isPlaying = false
-            if (visualPaneVisualizerView.visibility == View.VISIBLE) visualPaneVisualizerView.updateData(FloatArray(16))
-        }
         super.onPause()
     }
 
     private fun updateVisualizerCapture(sessionId: Int, explicitRequest: Boolean = false) {
         val service = AudioPlayerService.currentService
         val source = service?.analysisSource
-        if (!isPlayerResumed || (!CastManager.isCasting && sessionId <= 0) || source == null) {
+        if (!isPlayerResumed || CastManager.isCastingVideo ||
+            (!CastManager.isCasting && sessionId <= 0) || source == null
+        ) {
             visualizerBridge?.detach()
             if (::visualizerView.isInitialized) visualizerView.updateData(FloatArray(16))
-            if (::visualPaneVisualizerView.isInitialized) {
-                visualPaneVisualizerView.isPlaying = false
-                if (visualPaneVisualizerView.visibility == View.VISIBLE) {
-                    visualPaneVisualizerView.updateData(FloatArray(16))
-                }
-            }
             return
         }
         visualizerBridge?.attach(source) {
-            if (CastManager.isCasting) CastManager.isRemotePlaying to CastManager.analysisPositionMs
-            else service.isPlaying to service.currentPosition.toLong()
+            if (CastManager.isCasting) AudioPresentation(
+                CastManager.analysisPositionMs * 1_000L, System.nanoTime(),
+                if (CastManager.isRemotePlaying) 1f else 0f,
+                revision = CastManager.analysisSeekRevision, source = "Cast receiver position estimate",
+            ) else service.audioPresentation(source.id)
         }
     }
 
@@ -640,6 +668,12 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             Toast.makeText(this, "This storage location is not currently available", Toast.LENGTH_SHORT).show()
             return
         }
+        if (intent?.action == ACTION_CAST_VIDEO) {
+            queueStandaloneVideoForCast(targetUri, authoritativeTarget, requestedName, requestedMime,
+                intent.getLongExtra(EXTRA_CAST_VIDEO_POSITION, 0L),
+                intent.getBooleanExtra(EXTRA_CAST_VIDEO_PLAYING, true))
+            return
+        }
         val generation = playlistLoadGeneration.incrementAndGet()
         val displayName = requestedName
 
@@ -729,6 +763,31 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 applyPlaylistWhenServiceReady(0)
             }
         }.start()
+    }
+
+    private fun queueStandaloneVideoForCast(uri: Uri, reference: Uri, name: String, mime: String?,
+        positionMs: Long, playing: Boolean) {
+        val generation = playlistLoadGeneration.incrementAndGet()
+        val start = positionMs.coerceAtLeast(0L) to playing
+        requestedCastVideo = reference to start
+        if (AudioPlayerService.currentService == null) {
+            val restore = Intent(this, AudioPlayerService::class.java).setAction(AudioPlayerService.ACTION_RESTORE)
+            startForegroundService(restore)
+        }
+        fun enqueue(attempt: Int) {
+            if (generation != playlistLoadGeneration.get() || isFinishing || isDestroyed) return
+            val service = AudioPlayerService.currentService
+            if (service != null) {
+                service.selectVideoForCast(AudioTrack(uri, name, mediaKind = PlaylistMediaKind.VIDEO,
+                    sourceMimeType = mime, sourceReference = reference.toString()), start)
+            } else if (attempt < 20) {
+                window.decorView.postDelayed({ enqueue(attempt + 1) }, 100)
+            } else {
+                requestedCastVideo = null
+                Toast.makeText(this, "Could not start the Cast player", Toast.LENGTH_LONG).show()
+            }
+        }
+        enqueue(0)
     }
 
     private fun loadSharedMedia(intent: Intent, streams: List<Uri>) {
@@ -1362,6 +1421,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             })
         }
         rootLayout.addView(host, LinearLayout.LayoutParams(-1, 0, 1f))
+        applyFullscreenBlackBackdrop()
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN or
             View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
@@ -1369,10 +1429,32 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
     }
 
+    private fun applyFullscreenBlackBackdrop() {
+        if (!isLandscapeVideoFullscreen) return
+        if (!fullscreenBlackBackdropActive) {
+            fullscreenBlackBackdropActive = true
+            fullscreenRootBackground = rootLayout.background
+            fullscreenArtCardBackground = artCard.background
+        }
+        rootLayout.setBackgroundColor(Color.BLACK)
+        fullscreenVideoHost?.setBackgroundColor(Color.BLACK)
+        artCard.setBackgroundColor(Color.BLACK)
+    }
+
+    private fun restoreFullscreenBackdrop() {
+        if (!fullscreenBlackBackdropActive) return
+        rootLayout.background = fullscreenRootBackground
+        fullscreenRootBackground = null
+        artCard.background = fullscreenArtCardBackground
+        fullscreenArtCardBackground = null
+        fullscreenBlackBackdropActive = false
+    }
+
     private fun canShowVisualFullscreen(): Boolean = AudioPlayerService.currentService?.currentTrack != null
 
     private fun exitLandscapeVideoFullscreen() {
         if (!isLandscapeVideoFullscreen) return
+        restoreFullscreenBackdrop()
         isLandscapeVideoFullscreen = false
         updateTitleMenuHitTarget()
         fullscreenButtonHandler.removeCallbacks(hideFullscreenButton)
@@ -1465,8 +1547,13 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         val service = AudioPlayerService.currentService ?: return
         when (service.currentTrack?.mediaKind) {
             PlaylistMediaKind.VIDEO -> {
-                val playback = visualVideoPlayback ?: return
-                playback.seekTo(VideoControls.seekPosition(playback.positionMs + offsetMs, playback.durationMs))
+                if (CastManager.isCasting) {
+                    CastManager.seek(VideoControls.seekPosition(CastManager.displayPositionMs + offsetMs,
+                        CastManager.displayDurationMs.takeIf { it > 0L }))
+                } else {
+                    val playback = visualVideoPlayback ?: return
+                    playback.seekTo(VideoControls.seekPosition(playback.positionMs + offsetMs, playback.durationMs))
+                }
             }
             PlaylistMediaKind.AUDIO, PlaylistMediaKind.ANSI -> {
                 val casting = CastManager.isCasting
@@ -1703,20 +1790,39 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         }
         artCard.addView(albumArtView)
         fxArtworkView = FxArtworkView(this).apply {
-            setGraph(fxPipeline.graph())
+            setImageSourceWidthScale(fxPipeline.imageGeneratorWidthScale())
+            setGraph(fxPipeline.graph(hasImageSource = false))
         }
         artCard.addView(fxArtworkView, FrameLayout.LayoutParams(-1, -1))
+        fxArtworkView.onsetPresentation = { visualizerBridge?.onsetPresentation }
+        onsetDiagnosticView = OnsetDiagnosticView(this, onsetDiagnostics) { visualizerBridge?.onsetPresentation }
+        artCard.addView(onsetDiagnosticView, FrameLayout.LayoutParams(-1, -1))
+        setOnsetDiagnostics(onsetSettings.getBoolean("enabled", false), persist = false)
 
-        // The lower-third background hugs its text. Legacy spectrum bars are a
-        // failure/startup fallback and stop updating once GL has swapped a frame.
+        // The MTV-style lower third keeps the cover and metadata in one fading card.
         visualPaneMetadata = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(9), dp(6), dp(9), dp(6))
             background = GradientDrawable().apply {
                 cornerRadius = dp(6).toFloat()
                 setColor(0x26000000.toInt())
             }
+        }
+        visualPaneAlbumArt = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Album artwork"
+            visibility = View.GONE
+            background = GradientDrawable().apply { cornerRadius = dp(4).toFloat() }
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply {
+                marginEnd = dp(8)
+            }
+        }
+        visualPaneMetadata.addView(visualPaneAlbumArt)
+        visualPaneTextColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         visualPaneTitleText = TextView(this).apply {
             text = ""
@@ -1727,7 +1833,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        visualPaneMetadata.addView(visualPaneTitleText, LinearLayout.LayoutParams(-2, -2))
+        visualPaneTextColumn.addView(visualPaneTitleText, LinearLayout.LayoutParams(-2, -2))
         visualPaneDetailsText = TextView(this).apply {
             text = ""
             textSize = 10f
@@ -1737,23 +1843,24 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             maxLines = 4
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        visualPaneMetadata.addView(visualPaneDetailsText, LinearLayout.LayoutParams(-2, -2))
+        visualPaneTextColumn.addView(visualPaneDetailsText, LinearLayout.LayoutParams(-2, -2))
+        visualPaneMetadata.addView(visualPaneTextColumn, LinearLayout.LayoutParams(-2, -2))
+        visualPaneTextColumn.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            val size = bottom - top
+            if (size > 0) {
+                val artParams = visualPaneAlbumArt.layoutParams as LinearLayout.LayoutParams
+                if (artParams.width != size || artParams.height != size) {
+                    artParams.width = size
+                    artParams.height = size
+                    visualPaneAlbumArt.layoutParams = artParams
+                }
+            }
+        }
         artCard.addView(visualPaneMetadata, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply {
             leftMargin = dp(8)
             bottomMargin = dp(8)
         })
-        visualPaneVisualizerView = VisualizerView(this).apply {
-            contentDescription = "Full-width audio spectrum fallback while GPU effects start or recover"
-            minimumDisplayLevel = 0.18f
-            isPlaying = false
-        }
-        artCard.addView(visualPaneVisualizerView, FrameLayout.LayoutParams(-1, dp(52), Gravity.BOTTOM).apply {
-            bottomMargin = 0
-        })
-        fxArtworkView.onRenderAvailabilityChanged = { available ->
-            fxRenderAvailable = available
-            refreshVisualPaneFallback()
-        }
+        visualPaneMetadata.bringToFront()
         artCard.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
             val textMax = ((right - left) * 0.72f).toInt().coerceAtLeast(dp(80))
             visualPaneTitleText.maxWidth = textMax
@@ -1767,6 +1874,15 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             layoutParams = lp
         }
         artCard.addView(loadingIndicator)
+        castTvIndicator = ImageView(this).apply {
+            setImageResource(R.drawable.ic_cast_tv)
+            scaleType = ImageView.ScaleType.CENTER
+            setBackgroundColor(Color.BLACK)
+            contentDescription = getString(R.string.video_playing_on_tv)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            visibility = View.GONE
+        }
+        artCard.addView(castTvIndicator, FrameLayout.LayoutParams(-1, -1))
         fullscreenVideoButton = TextView(this).apply {
             text = "⛶  Full screen"
             textSize = 14f
@@ -1839,13 +1955,12 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                     isUserSeeking = false
                     val dur = AudioPlayerService.currentService?.currentDuration ?: 0
                     val targetMs = (progressBar.progress / 1000f * dur).toInt()
-                    if (AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO) {
+                    if (!CastManager.isCasting &&
+                        AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO
+                    ) {
                         val videoDuration = visualVideoPlayback?.durationMs ?: 0L
                         visualVideoPlayback?.seekTo((progressBar.progress / 1000f * videoDuration).toLong())
                         return
-                    }
-                    if (CastManager.isCasting) {
-                        CastManager.seek(targetMs.toLong())
                     }
                     AudioPlayerService.currentService?.seekTo(targetMs)
                 }
@@ -2042,26 +2157,28 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         configureSkinLayout()
         installTitleMenuHitTarget()
 
-        // One capture bridge serves the normal visual pane and optional classic skins.
-        // It used to be created only by the Winamp setup path, which left the standard
-        // player's visible spectrum with no PCM source attached.
-        visualizerBridge = RealAudioVisualizerBridge {
+        // One capture bridge serves the InfiniFX chain and optional classic skins.
+        visualizerBridge = RealAudioVisualizerBridge(onsetDiagnostics) {
+            if (CastManager.isCastingVideo) return@RealAudioVisualizerBridge
             val playing = if (CastManager.isCasting) CastManager.isRemotePlaying
                 else AudioPlayerService.currentService?.isPlaying == true
             visualizerBridge?.getSpectrum(visualizerBands, isPlaying = playing)
             if (::visualizerView.isInitialized) visualizerView.updateData(visualizerBands)
-            if (::visualPaneVisualizerView.isInitialized && visualPaneVisualizerView.visibility == View.VISIBLE) {
-                visualPaneVisualizerView.updateData(visualizerBands)
-            }
             if (::fxArtworkView.isInitialized) {
                 if (playing) {
                     val vu = FloatArray(4)
                     visualizerBridge?.getVuLevels(vu, isPlaying = true)
+                    val playbackPositionMs = if (CastManager.isCasting) CastManager.displayPositionMs
+                        else AudioPlayerService.currentService?.currentPosition?.toLong() ?: 0L
+                    visualizerBridge?.getWaveform(visualizerWaveform, isPlaying = true)
                     fxArtworkView.setAudioMetadata(
                         FxAudioMetadataAdapter.snapshot(
                             visualizerBands.copyOf(), vu, System.nanoTime().coerceAtLeast(0L),
                             bpm = visualizerBridge?.getTempoBpm(),
-                            onset = visualizerBridge?.getRecentTempoOnset(),
+                            waveform = visualizerWaveform,
+                            audioGain = fxPipeline.audioGain(),
+                            autoGain = fxPipeline.autoGain(),
+                            playbackPositionMs = playbackPositionMs,
                         )
                     )
                 } else {
@@ -2106,9 +2223,6 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 openExternally()
             }
             override fun onSeek(positionMs: Int) {
-                if (CastManager.isCasting) {
-                    CastManager.seek(positionMs.toLong())
-                }
                 AudioPlayerService.currentService?.seekTo(positionMs)
             }
             override fun onVolumeChanged(volume: Float) {
@@ -2300,6 +2414,15 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             setOnClickListener { showCastDialog() }
         }
         toolRow.addView(dockedCastBtn, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+            marginStart = dp(4)
+            marginEnd = dp(4)
+        })
+        dockedClearBtn = Button(this).apply {
+            formatCompactButton(this, "Clear", textSizeSp = 11f, padH = 6, padV = 3)
+            contentDescription = "Clear playlist"
+            setOnClickListener { confirmClearPlaylist("playlist-toolbar") }
+        }
+        toolRow.addView(dockedClearBtn, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
             marginStart = dp(4)
             marginEnd = dp(4)
         })
@@ -2911,6 +3034,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     }
 
     private fun stopVisualVideo() {
+        pendingLocalVideoPlayback = null
         visualVideoPlaying = false
         runCatching { visualVideoPlayback?.stop() }
         visualVideoInput?.close()
@@ -2931,25 +3055,6 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             visualImageCache.put(uri.toString(), bitmap)
             bitmap
         }.getOrNull()
-    }
-
-    private fun createFxFallbackArtwork(): Bitmap {
-        val width = 640
-        val height = 360
-        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmap ->
-            val canvas = Canvas(bitmap)
-            val background = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = LinearGradient(0f, 0f, width.toFloat(), height.toFloat(),
-                    intArrayOf(0xFF101C35.toInt(), 0xFF203B62.toInt(), 0xFF612D4B.toInt()),
-                    null, Shader.TileMode.CLAMP)
-            }
-            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), background)
-            background.shader = null
-            background.color = 0x5567D9FF
-            canvas.drawCircle(width * 0.30f, height * 0.58f, height * 0.34f, background)
-            background.color = 0x66FFB15E
-            canvas.drawCircle(width * 0.72f, height * 0.42f, height * 0.27f, background)
-        }
     }
 
     private fun loadPlaylistImage(track: AudioTrack, generation: Long) {
@@ -3072,10 +3177,20 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         playback.listener = object : VideoPlayback.Listener {
             override fun onReady(metadata: StreamMetadata) {
                 runOnUiThread {
+                    visualVideoInput?.let { input ->
+                        com.infinifolder.storage.DiagnosticLog.record("audio.visual.video.ready",
+                            "access=${input.access} readBytes=${playback.streamBytesRead} " +
+                                "replayedBytes=${playback.replayedBytes} length=${input.metadata.length}")
+                    }
                     loadingIndicator.visibility = View.GONE
                     val size = listOfNotNull(metadata.attributes["width"], metadata.attributes["height"])
                         .takeIf { it.isNotEmpty() }?.joinToString("×")
                     if (size != null) visualPaneDetailsText.text = "VIDEO  $size"
+                    pendingLocalVideoPlayback?.let { (position, playing) ->
+                        pendingLocalVideoPlayback = null
+                        if (position > 0) playback.seekTo(position)
+                        if (!playing || CastManager.canCastVideo(track)) playback.pause()
+                    }
                     totalTimeText.text = formatTime(playback.durationMs ?: 0L)
                     AudioPlayerService.currentService?.let(::updateDisplayedProgress)
                 }
@@ -3119,9 +3234,11 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         return playback
     }
 
-    private fun loadPlaylistVideo(track: AudioTrack, generation: Long) {
+    private fun loadPlaylistVideo(track: AudioTrack, generation: Long, startMs: Long = 0,
+        autoplay: Boolean = true) {
         albumArtView.visibility = View.GONE
         loadingIndicator.visibility = View.VISIBLE
+        pendingLocalVideoPlayback = startMs to autoplay
         val playback = try {
             ensureVisualVideoPlayback(track).also { it.view.visibility = View.VISIBLE }
         } catch (error: Exception) {
@@ -3146,12 +3263,24 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                     source.close()
                     return@runOnUiThread
                 }
+                if (CastManager.canCastVideo(track)) {
+                    source.close()
+                    playback.view.visibility = View.GONE
+                    loadingIndicator.visibility = View.GONE
+                    return@runOnUiThread
+                }
+                val previousInput = visualVideoInput
+                if (previousInput != null) {
+                    try { playback.stop() } finally { previousInput.close() }
+                }
                 visualVideoInput = source
                 playback.view.visibility = View.VISIBLE
+                val prepareFrame = autoplay || startMs > 0
+                if (!prepareFrame) loadingIndicator.visibility = View.GONE
                 try {
                     val file = source.file
-                    if (file != null) playback.openFile(file, source.metadata, autoPlay = true)
-                    else playback.openResource(source.resource, autoPlay = true)
+                    if (file != null) playback.openFile(file, source.metadata, autoPlay = prepareFrame)
+                    else playback.openResource(source.resource, autoPlay = prepareFrame)
                 } catch (error: Exception) {
                     stopVisualVideo()
                     loadingIndicator.visibility = View.GONE
@@ -3196,6 +3325,10 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
 
         val density = resources.displayMetrics.density
         rootLayout.setBackgroundColor(theme.background)
+        if (fullscreenBlackBackdropActive) {
+            fullscreenRootBackground = rootLayout.background
+            rootLayout.setBackgroundColor(Color.BLACK)
+        }
 
         val isWinamp = (theme.id == AppThemeId.WINAMP_CLASSIC || theme.id == AppThemeId.CUSTOM_WSZ)
         val isWmp = theme.id == AppThemeId.WMP_GLASS
@@ -3249,6 +3382,8 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             dockedDiagnosticsBtn.setTextColor(theme.buttonText)
             dockedCastBtn?.background = ThemeManager.createButtonDrawable(theme, density)
             dockedCastBtn?.setTextColor(theme.buttonText)
+            dockedClearBtn.background = ThemeManager.createButtonDrawable(theme, density)
+            dockedClearBtn.setTextColor(theme.buttonText)
 
             updateDockedPlaylist()
         } else {
@@ -3315,11 +3450,14 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             setColor(Color.BLACK)
             setStroke((1 * density).toInt().coerceAtLeast(1), theme.cardStroke)
         }
+        if (fullscreenBlackBackdropActive) {
+            fullscreenArtCardBackground = artCard.background
+            artCard.setBackgroundColor(Color.BLACK)
+        }
 
         // Visualizer styling
         visualizerView.applyTheme(theme)
         visualizerView.visibility = View.VISIBLE
-        visualPaneVisualizerView.applyTheme(theme)
 
         // Seekbar thumb
         val seekThumb = if (isWinamp) ThemeManager.createSeekThumbDrawable() else null
@@ -3434,6 +3572,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         val service = AudioPlayerService.currentService
         when (service?.currentTrack?.mediaKind) {
             PlaylistMediaKind.VIDEO -> {
+                if (CastManager.isCasting) { CastManager.togglePlayPause(); return }
                 val playback = visualVideoPlayback ?: return
                 if (playback.isPlaying) playback.pause() else playback.play()
                 visualVideoPlaying = playback.isPlaying
@@ -3449,7 +3588,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     private fun playCurrentMediaPlayback() {
         val service = AudioPlayerService.currentService
         when (service?.currentTrack?.mediaKind) {
-            PlaylistMediaKind.VIDEO -> visualVideoPlayback?.play()
+            PlaylistMediaKind.VIDEO -> if (CastManager.isCasting) CastManager.play() else visualVideoPlayback?.play()
             PlaylistMediaKind.IMAGE -> service?.onVisualItemCompleted()
             else -> if (CastManager.isCasting) CastManager.play()
                 else if (service != null && service.playlist.isNotEmpty()) service.play()
@@ -3461,6 +3600,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         val service = AudioPlayerService.currentService
         when (service?.currentTrack?.mediaKind) {
             PlaylistMediaKind.VIDEO -> {
+                if (CastManager.isCasting) { CastManager.seek(0); CastManager.pause(); return }
                 visualVideoPlayback?.pause()
                 visualVideoPlayback?.seekTo(0)
                 visualVideoPlaying = false
@@ -3483,7 +3623,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     }
 
     private fun updatePlayPauseButton(isPlaying: Boolean) {
-        val displayedPlaying = if (AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO)
+        val displayedPlaying = if (!CastManager.isCasting && AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO)
             visualVideoPlaying else isPlaying
         fullscreenPlayPauseControl?.let { control ->
             control.text = if (displayedPlaying) "⏸" else "▶"
@@ -3694,7 +3834,11 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         val track = service.currentTrack
         service.equalizerSnapshot()?.let(dockedEqualizerView::render)
         updateTrackView(track)
-        val isPlaying = if (CastManager.isCasting) CastManager.isRemotePlaying else service.isPlaying
+        val isPlaying = when {
+            CastManager.isCasting -> CastManager.isRemotePlaying
+            track?.mediaKind == PlaylistMediaKind.VIDEO -> visualVideoPlaying
+            else -> service.isPlaying
+        }
         val overlayingAudio = service.activeAnsiOverlay?.followingAudio?.let {
             track?.mediaKind == PlaylistMediaKind.AUDIO &&
                 it.authoritativeUri == track.authoritativeUri && it.startByte == track.startByte &&
@@ -3705,7 +3849,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         updateProgressAnimation(isPlaying)
         updatePlayPauseButton(isPlaying)
         loadingIndicator.visibility = if (service.isLoading) View.VISIBLE else View.GONE
-        visualizerView.isPlaying = isPlaying
+        visualizerView.isPlaying = isPlaying && !CastManager.isCastingVideo
 
         if (::winampMainWindowView.isInitialized) {
             winampMainWindowView.isPlaying = isPlaying
@@ -3808,31 +3952,48 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         progressFramePosted = false
     }
 
-    private fun refreshVisualPaneFallback() {
-        if (!::visualPaneVisualizerView.isInitialized) return
-        val service = AudioPlayerService.currentService
-        val audioPane = service?.currentTrack?.mediaKind == PlaylistMediaKind.AUDIO && !isShowingAnsiOverlay
-        val show = audioPane && !fxRenderAvailable
-        visualPaneVisualizerView.visibility = if (show) View.VISIBLE else View.GONE
-        val playing = if (CastManager.isCasting) CastManager.isRemotePlaying else service?.isPlaying == true
-        visualPaneVisualizerView.isPlaying = show && playing
-        if (show) visualPaneVisualizerView.updateData(visualizerBands)
-    }
-
-    private fun hideVisualPaneFallback() {
-        if (!::visualPaneVisualizerView.isInitialized) return
-        visualPaneVisualizerView.visibility = View.GONE
-        visualPaneVisualizerView.isPlaying = false
-    }
-
     private fun updateTrackView(track: AudioTrack?) {
         if (track == null) {
-            if (::fxArtworkView.isInitialized) fxArtworkView.setSourceBitmap(null)
-            if (::visualPaneVisualizerView.isInitialized) hideVisualPaneFallback()
-            fxRenderAvailable = false
+            if (activeVisualTrackKey != null) {
+                activeVisualTrackKey = null
+                visualLoadGeneration.incrementAndGet()
+                visualImageAdvanceHandler.removeCallbacks(visualImageAdvanceRunnable)
+                albumArtView.animate().cancel()
+                (albumArtView.drawable as? android.graphics.drawable.Animatable)?.stop()
+                stopVisualImageAnimation()
+                stopVisualVideo()
+                albumArtView.tag = null
+                albumArtView.setImageDrawable(null)
+                ansiTerminalView.animate().cancel()
+                ansiTerminalView.setPlaying(false)
+                ansiTerminalView.setDocument(null)
+                ansiTerminalView.visibility = View.GONE
+                isShowingAnsiOverlay = false
+            }
+            trackTitleText.text = "No track selected"
+            trackArtistText.text = ""
+            technicalInfoText.text = ""
+            dockedAlbumArt.tag = null
+            dockedAlbumArt.setImageDrawable(null)
+            dockedTrackTitle.text = "No track selected"
+            dockedTrackArtist.text = ""
+            dockedTrackDetails.text = ""
+            visualPaneTitleText.text = ""
+            visualPaneDetailsText.text = ""
+            visualPaneMetadata.visibility = View.GONE
+            if (::visualPaneAlbumArt.isInitialized) {
+                visualPaneAlbumArt.setImageDrawable(null)
+                visualPaneAlbumArt.visibility = View.GONE
+            }
+            if (::fxArtworkView.isInitialized) {
+                fxArtworkView.setSourceBitmap(null)
+                fxArtworkView.setGraph(org.infiniforge.fx.api.FxGraph("empty-visual-chain", emptyList(), emptyList()))
+            }
             if (::visualFxEditorOverlayButton.isInitialized) visualFxEditorOverlayButton.visibility = View.GONE
             if (::albumArtView.isInitialized) albumArtView.alpha = 1f
             if (::visualPaneMetadata.isInitialized) visualPaneMetadata.alpha = 1f
+            applyFullscreenBlackBackdrop()
+            updateCastVisualPane()
             return
         }
         val service = AudioPlayerService.currentService
@@ -3844,13 +4005,15 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         }
         val wasShowingAnsi = ansiTerminalView.visibility == View.VISIBLE
         val visualKey = "${service?.currentIndex ?: -1}:${track.mediaKind}:${track.uri}:${track.startByte}:${track.lengthBytes}"
+        val randomizedPreset = track.mediaKind == PlaylistMediaKind.AUDIO &&
+            service != null && randomizeFxPresetForTrack(service)
         val changedVisual = visualKey != activeVisualTrackKey
+        if (randomizedPreset || changedVisual) CastManager.updateVisualization(fxPipeline.snapshot())
         if (changedVisual) {
             activeVisualTrackKey = visualKey
             if (::fxArtworkView.isInitialized) {
-                fxRenderAvailable = false
                 fxArtworkView.setSourceBitmap(null)
-                fxArtworkView.setGraph(fxPipeline.graph(), resetHistory = true)
+                fxArtworkView.setGraph(fxPipeline.graph(hasImageSource = false), resetHistory = true)
             }
             visualLoadGeneration.incrementAndGet()
             visualImageAdvanceHandler.removeCallbacks(visualImageAdvanceRunnable)
@@ -3881,10 +4044,12 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 directoryEntryBitmap(track, dp(256)) else null
 
         val generation = visualLoadGeneration.get()
+        visualPaneAlbumArt.setImageDrawable(null)
+        visualPaneAlbumArt.visibility = View.GONE
         when (track.mediaKind) {
             PlaylistMediaKind.ANSI -> {
                 fxArtworkView.setSourceBitmap(null)
-                hideVisualPaneFallback()
+                fxArtworkView.setGraph(org.infiniforge.fx.api.FxGraph("ansi-visual-chain", emptyList(), emptyList()))
                 visualFxEditorOverlayButton.visibility = View.GONE
                 albumArtView.alpha = 1f
                 visualPaneMetadata.alpha = 1f
@@ -3904,8 +4069,10 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 }
             }
             PlaylistMediaKind.IMAGE -> {
-                if (changedVisual) fxArtworkView.setSourceBitmap(null)
-                hideVisualPaneFallback()
+                if (changedVisual) {
+                    fxArtworkView.setSourceBitmap(null)
+                    fxArtworkView.setGraph(org.infiniforge.fx.api.FxGraph("image-viewer-chain", emptyList(), emptyList()), resetHistory = true)
+                }
                 visualFxEditorOverlayButton.visibility = View.GONE
                 visualPaneMetadata.alpha = 1f
                 isShowingAnsiOverlay = false
@@ -3924,7 +4091,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             }
             PlaylistMediaKind.VIDEO -> {
                 fxArtworkView.setSourceBitmap(null)
-                hideVisualPaneFallback()
+                fxArtworkView.setGraph(org.infiniforge.fx.api.FxGraph("video-visual-chain", emptyList(), emptyList()))
                 visualFxEditorOverlayButton.visibility = View.GONE
                 visualPaneMetadata.alpha = 1f
                 isShowingAnsiOverlay = false
@@ -3937,7 +4104,15 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 albumArtView.visibility = View.VISIBLE
                 if (wasShowingAnsi) albumArtView.alpha = 0f
                 visualPaneDetailsText.text = metadataDetails.ifBlank { "VIDEO" }
-                if (changedVisual) loadPlaylistVideo(track, generation)
+                val handoff = requestedCastVideo?.takeIf { it.first == track.authoritativeUri }?.second
+                if (handoff != null) requestedCastVideo = null
+                val remoteVideo = CastManager.canCastVideo(track)
+                if ((changedVisual || handoff != null) && !remoteVideo) {
+                    loadPlaylistVideo(track, generation, handoff?.first ?: 0L, handoff?.second ?: true)
+                }
+                if (handoff != null && !remoteVideo) {
+                    startActivity(Intent(this, CastRouteActivity::class.java))
+                }
             }
             PlaylistMediaKind.AUDIO -> {
                 val audioArtwork = track.artwork ?: track.directoryArtwork
@@ -3956,7 +4131,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 visualPaneDetailsText.text = remainingRows.joinToString("\n") { it.ifBlank { "\u00A0" } }
                 if (ansiOverlay != null) {
                     fxArtworkView.setSourceBitmap(null)
-                    hideVisualPaneFallback()
+                    fxArtworkView.setGraph(org.infiniforge.fx.api.FxGraph("ansi-visual-chain", emptyList(), emptyList()))
                     visualFxEditorOverlayButton.visibility = View.GONE
                     albumArtView.alpha = 1f
                     visualPaneMetadata.alpha = 1f
@@ -3970,25 +4145,21 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                     visualPaneDetailsText.text = "ANSI output · ${metadataDetails.ifBlank { track.title }}"
                 } else {
                     isShowingAnsiOverlay = false
-                    refreshVisualPaneFallback()
                     ansiTerminalView.setPlaying(false)
                     if (!wasShowingAnsi) {
                         ansiTerminalView.visibility = View.GONE
                         ansiTerminalView.setDocument(null)
                     }
-                    albumArtView.visibility = View.VISIBLE
-                    val artDrawable = activeArtwork?.let { BitmapDrawable(resources, it).apply { isFilterBitmap = true } }
-                        ?: getDrawable(android.R.drawable.ic_media_play)
-                    if (activeArtwork != null) {
-                        albumArtView.setBackgroundColor(Color.TRANSPARENT)
-                    } else {
-                        albumArtView.setBackgroundColor(ThemeManager.getAudioPlayerTheme(this).alternateBackground)
-                    }
-                    if (fxArtworkView.visibility != View.VISIBLE) {
-                        fxArtworkView.setSourceBitmap(activeArtwork ?: fxFallbackArtwork)
-                    }
-                    if (wasShowingAnsi) crossfadeFromAnsiToAlbumArt(artDrawable)
-                    else if (changedVisual || albumArtView.drawable == null || audioArtwork != null) showPlaylistImageDrawable(artDrawable)
+                    albumArtView.visibility = View.GONE
+                    albumArtView.alpha = 1f
+                    visualPaneAlbumArt.setImageBitmap(audioArtwork)
+                    visualPaneAlbumArt.visibility = if (audioArtwork != null) View.VISIBLE else View.GONE
+                    fxArtworkView.setSourceBitmap(audioArtwork)
+                    fxArtworkView.setImageSourceWidthScale(fxPipeline.imageGeneratorWidthScale())
+                    fxArtworkView.setGraph(
+                        fxPipeline.graph(hasImageSource = audioArtwork != null),
+                        resetHistory = changedVisual || randomizedPreset,
+                    )
                 }
             }
         }
@@ -4060,16 +4231,58 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 winampMainWindowView.kbps = kbps
             }
         }
+        applyFullscreenBlackBackdrop()
+        updateCastVisualPane()
         updateDockedPlaylist()
     }
 
     private fun canShowFxPipelineEditor(): Boolean =
         AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.AUDIO && !isShowingAnsiOverlay
 
+    private fun randomizeFxPresetForTrack(service: AudioPlayerService): Boolean {
+        val revision = service.trackPlaybackRevision
+        val playback = service to revision
+        if (revision == 0L || playback == lastFxPresetPlayback || fxPipelineDialog?.isShowing == true) return false
+        lastFxPresetPlayback = playback
+        if (!fxPresetStore.randomizePerTrack()) return false
+
+        return fxPipeline.restoreRandomPreset(fxPresetStore.load() + FxEffectPipeline.builtInPresets())
+    }
+
+    private fun setOnsetDiagnosticsFromEditor(enabled: Boolean) = setOnsetDiagnostics(enabled)
+
+    private fun setOnsetDiagnostics(enabled: Boolean, persist: Boolean = true) {
+        onsetDiagnostics.enabled = enabled
+        fxArtworkView.triggerObserver = onsetDiagnostics.takeIf { enabled }
+        if (persist) onsetSettings.edit().putBoolean("enabled", enabled).apply()
+        updateOnsetDiagnosticsVisibility()
+    }
+
+    private fun updateOnsetDiagnosticsVisibility() {
+        if (::onsetDiagnosticView.isInitialized) onsetDiagnosticView.visibility =
+            if (onsetDiagnostics.enabled && !CastManager.isCastingVideo && canShowFxPipelineEditor()) View.VISIBLE else View.GONE
+    }
+
     private fun showFxPipelineEditor() {
-        FxPipelineEditor(this, fxPipeline) {
-            if (::fxArtworkView.isInitialized) fxArtworkView.setGraph(fxPipeline.graph())
+        if (fxPipelineDialog?.isShowing == true) return
+        val dialog = FxPipelineEditor(this, fxPipeline, onsetDiagnostics.enabled, ::setOnsetDiagnosticsFromEditor) {
+            CastManager.updateVisualization(fxPipeline.snapshot())
+            if (::fxArtworkView.isInitialized) {
+                fxArtworkView.setImageSourceWidthScale(fxPipeline.imageGeneratorWidthScale())
+                fxArtworkView.setGraph(fxPipeline.graph(hasImageSource = fxArtworkView.hasSourceBitmap))
+            }
         }.show()
+        fxPipelineDialog = dialog
+        dialog.setOnDismissListener {
+            fxPipelineDialog = null
+            val service = AudioPlayerService.currentService
+            val track = service?.currentTrack
+            if (service != null && track?.mediaKind == PlaylistMediaKind.AUDIO &&
+                (service to service.trackPlaybackRevision) != lastFxPresetPlayback
+            ) {
+                updateTrackView(track)
+            }
+        }
     }
 
     private fun showDiagnosticsDialog() {
@@ -4358,6 +4571,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         val playerMenu = popup.menu.addSubMenu("⏵ Player")
         playerMenu.add("▤  Playlist").setOnMenuItemClickListener { showPlaylistDialog(); true }
         playerMenu.add("＋  Add media to playlist").setOnMenuItemClickListener { showAddTracksDialog(); true }
+        playerMenu.add("Clear playlist…").setOnMenuItemClickListener { confirmClearPlaylist("player-menu"); true }
         playerMenu.add("◉  Cast").setOnMenuItemClickListener { showCastDialog(); true }
         playerMenu.add("⇄  Audio output routing").setOnMenuItemClickListener { launchAudioOutput(); true }
         playerMenu.add("↗  Open with another app").setOnMenuItemClickListener { openExternally(); true }
@@ -4398,8 +4612,8 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     }
 
     private fun showPlaylistDialog() {
-        val service = AudioPlayerService.currentService ?: return
-        if (selectedPlaylistIndex !in service.playlist.indices) selectedPlaylistIndex = service.currentIndex
+        val service = AudioPlayerService.currentService
+        if (service != null && selectedPlaylistIndex !in service.playlist.indices) selectedPlaylistIndex = service.currentIndex
         val adapter = android.widget.ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, mutableListOf())
         playlistDialogAdapter = adapter
         val dialog = ThemeManager.createDialogBuilder(this)
@@ -4410,18 +4624,18 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                     selectedPlaylistIndices.clear()
                     selectedPlaylistIndices.add(which)
                 }
-                service.jumpTo(which)
+                AudioPlayerService.currentService?.jumpTo(which)
                 updateDockedPlaylist()
                 refreshPlaylistDialog()
             }
             .setPositiveButton("Add to playlist") { _, _ -> showAddTracksDialog() }
-            .setNeutralButton("Remove selected") { _, _ -> removeSelectedPlaylistItem() }
+            .setNeutralButton("Remove…", null)
             .setNegativeButton("Close", null)
             .create()
         playlistDialog = dialog
         dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled =
-                selectedPlaylistIndex in service.playlist.indices
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener { showPlaylistRemoveActions() }
+            refreshPlaylistDialog()
             val listView = dialog.listView
             listView.setOnItemLongClickListener { _, row, position, _ ->
                 showPlaylistItemMenu(row, position)
@@ -4486,7 +4700,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                             }
                         }
                     }
-                    2 -> confirmClearPlaylist(service)
+                    2 -> confirmClearPlaylist("remove-menu")
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -4611,21 +4825,24 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         selectedPlaylistIndex = service.currentIndex
     }
 
-    private fun confirmClearPlaylist(service: AudioPlayerService) {
-        if (synchronized(service.playlist) { service.playlist.isEmpty() }) {
-            Toast.makeText(this, "The playlist is already empty", Toast.LENGTH_SHORT).show()
-            return
-        }
+    private fun confirmClearPlaylist(source: String) {
+        com.infinifolder.storage.DiagnosticLog.record("audio.playlist.clear.dialog", "source=$source")
         ThemeManager.createDialogBuilder(this)
             .setTitle("Clear playlist?")
-            .setMessage("This stops playback and clears the saved working playlist.")
-            .setPositiveButton("Clear") { _, _ ->
-                service.clearPlaylist()
-                selectedPlaylistIndex = -1
-                selectedPlaylistIndices.clear()
-                hasExplicitPlaylistSelection = true
-                updateDockedPlaylist(forceRebuild = true)
-                refreshPlaylistDialog()
+            .setMessage("This stops playback and clears the working playlist.")
+            .setPositiveButton("Clear playlist") { _, _ ->
+                // Invalidate imports before the request reaches the playback service.
+                playlistLoadGeneration.incrementAndGet()
+                hidePlaylistLoading()
+                val command = Intent(this, AudioPlayerService::class.java)
+                    .setAction(AudioPlayerService.ACTION_CLEAR_PLAYLIST)
+                com.infinifolder.storage.DiagnosticLog.record("audio.playlist.clear.confirmed", "source=$source")
+                try {
+                    startService(command)
+                } catch (error: IllegalStateException) {
+                    com.infinifolder.storage.DiagnosticLog.record("audio.playlist.clear.dispatch.failed", error = error)
+                    Toast.makeText(this, "Could not clear the playlist", Toast.LENGTH_SHORT).show()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -4782,10 +4999,10 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     private fun refreshPlaylistDialog() {
         val dialog = playlistDialog ?: return
         val adapter = playlistDialogAdapter ?: return
-        val service = AudioPlayerService.currentService ?: return
-        val list = synchronized(service.playlist) { ArrayList(service.playlist) }
+        val service = AudioPlayerService.currentService
+        val list = service?.let { synchronized(it.playlist) { ArrayList(it.playlist) } }.orEmpty()
         val titles = list.mapIndexed { index, track ->
-            val currentMark = if (index == service.currentIndex) "▶" else " "
+            val currentMark = if (index == service?.currentIndex) "▶" else " "
             val selectedMark = if (index in selectedPlaylistIndices) "✓" else " "
             val title = if (!track.artist.isNullOrBlank() && track.artist != "Unknown Artist") "${track.artist} - ${track.title}" else track.title
             val duration = if (track.durationMs > 0) formatTime(track.durationMs) else "--"
@@ -4794,7 +5011,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         val selectedCount = selectedPlaylistIndices.size.takeIf { it > 0 }
             ?: if (!hasExplicitPlaylistSelection && selectedPlaylistIndex in list.indices) 1 else 0
         dialog.setTitle("Playlist (${list.size} tracks, $selectedCount selected)")
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = selectedCount > 0
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = list.isNotEmpty()
         adapter.clear()
         adapter.addAll(titles)
     }
@@ -4822,11 +5039,17 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
 
     override fun onTrackChanged(track: AudioTrack?, index: Int, total: Int) {
         runOnUiThread {
+            if (track != null && AudioPlayerService.currentService?.currentTrack == null) return@runOnUiThread
             refreshDockedEqualizer()
-            // Keep the visual pane fullscreen as the queue advances across songs.
-            // A cleared queue is the only track-change event that ends this mode.
-            if (isLandscapeVideoFullscreen && track == null) {
-                exitLandscapeVideoFullscreen()
+            if (track == null && total == 0) {
+                // Invalidate unfinished imports and the launch request before restoring the empty view.
+                playlistLoadGeneration.incrementAndGet()
+                hidePlaylistLoading()
+                requestedCastVideo = null
+                setIntent(Intent(this, AudioPlayerActivity::class.java))
+                selectedPlaylistIndices.clear()
+                hasExplicitPlaylistSelection = false
+                if (isLandscapeVideoFullscreen) exitLandscapeVideoFullscreen()
             }
             selectedPlaylistIndex = index.takeIf { it in 0 until total } ?: -1
             if (!hasExplicitPlaylistSelection) {
@@ -4880,8 +5103,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             if (effectivePlaying && !CastManager.isCasting) updateVisualizerCapture(AudioPlayerService.currentService?.audioSessionId ?: 0)
             updatePlayPauseButton(effectivePlaying)
             loadingIndicator.visibility = if (isLoading) View.VISIBLE else View.GONE
-            visualizerView.isPlaying = effectivePlaying
-            visualPaneVisualizerView.isPlaying = visualPaneVisualizerView.visibility == View.VISIBLE && effectivePlaying
+            visualizerView.isPlaying = effectivePlaying && !CastManager.isCastingVideo
             if (::winampMainWindowView.isInitialized) {
                 winampMainWindowView.isPlaying = effectivePlaying
                 winampMainWindowView.isPaused = (!effectivePlaying && ((AudioPlayerService.currentService?.currentPosition ?: 0) > 0 || CastManager.isCasting))
@@ -4933,7 +5155,6 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         runOnUiThread {
             updatePlayPauseButton(false)
             visualizerView.isPlaying = false
-            if (::visualPaneVisualizerView.isInitialized) visualPaneVisualizerView.isPlaying = false
             progressBar.progress = 1000
             currentTimeText.text = totalTimeText.text
             if (::timerLedView.isInitialized) {
@@ -5006,7 +5227,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         val items = mutableListOf("Google Cast", "Bluetooth and audio output")
         if (CastManager.isCasting) items.add("Disconnect from ${CastManager.deviceName ?: "Cast"}")
         ThemeManager.createDialogBuilder(this)
-            .setTitle("Audio output")
+            .setTitle("Cast and audio output")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> startActivity(Intent(this, CastRouteActivity::class.java))
@@ -5018,9 +5239,32 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             .show()
     }
 
+    private fun updateCastVisualPane() {
+        if (!::castTvIndicator.isInitialized) return
+        val onTv = CastManager.isCastingVideo
+        castTvIndicator.visibility = if (onTv) View.VISIBLE else View.GONE
+        fxArtworkView.setRenderingEnabled(!onTv)
+        updateOnsetDiagnosticsVisibility()
+        if (onTv) {
+            fxArtworkView.setAudioMetadata(null)
+            visualizerView.isPlaying = false
+            castTvIndicator.bringToFront()
+            fullscreenVideoButton.bringToFront()
+            visualFxEditorOverlayButton.bringToFront()
+        }
+        if (::winampMainWindowView.isInitialized) {
+            winampMainWindowView.visualizerBridge = if (onTv) null else visualizerBridge
+        }
+    }
+
     override fun onCastStateChanged(isCasting: Boolean, device: String?) {
         runOnUiThread {
             updateCastButtonState()
+            updateCastVisualPane()
+            if (CastManager.isCastingVideo && AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO) {
+                visualVideoPlayback?.view?.visibility = View.GONE
+                loadingIndicator.visibility = View.GONE
+            }
             updateVisualizerCapture(AudioPlayerService.currentService?.audioSessionId ?: 0)
             val playing = if (isCasting) CastManager.isRemotePlaying else (AudioPlayerService.currentService?.isPlaying == true)
             updateProgressAnimation(playing)
@@ -5040,8 +5284,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 if (::winampMainWindowView.isInitialized) {
                     winampMainWindowView.isPlaying = isPlaying
                 }
-                visualizerView.isPlaying = isPlaying
-                visualPaneVisualizerView.isPlaying = visualPaneVisualizerView.visibility == View.VISIBLE && isPlaying
+                visualizerView.isPlaying = isPlaying && !CastManager.isCastingVideo
             }
         }
     }
@@ -5075,10 +5318,17 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         super.onDestroy()
         stopProgressFrames()
         visualizerBridge?.detach()
+        if (CastManager.localVideo === castLocalVideo) CastManager.localVideo = null
         CastManager.removeListener(this)
         AudioPlayerService.removeListener(this)
         ThemeManager.removeListener(this)
         // Back/close only hides the player: the service keeps the track (playing or paused) available
         // from its notification. Finished playback shuts the service down by itself.
+    }
+
+    companion object {
+        const val ACTION_CAST_VIDEO = "com.infinimedia.action.CAST_VIDEO"
+        const val EXTRA_CAST_VIDEO_POSITION = "com.infinimedia.extra.CAST_VIDEO_POSITION"
+        const val EXTRA_CAST_VIDEO_PLAYING = "com.infinimedia.extra.CAST_VIDEO_PLAYING"
     }
 }

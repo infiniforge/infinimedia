@@ -19,8 +19,9 @@ import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import com.infinifolder.theme.ThemeManager
-import org.infiniforge.fx.api.BuiltinFx
+import org.infiniforge.fx.api.FxEffectCategory
 import org.infiniforge.fx.api.FxEffectDescriptor
 import org.infiniforge.fx.api.FxParameterDescriptor
 import org.infiniforge.fx.api.FxParameterType
@@ -32,13 +33,31 @@ import kotlin.math.roundToInt
 internal class FxPipelineEditor(
     private val context: Context,
     private val pipeline: FxEffectPipeline,
+    private val showOnsetDiagnostics: Boolean,
+    private val onDiagnosticsChanged: (Boolean) -> Unit,
     private val onGraphChanged: () -> Unit,
 ) {
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Int) = (value * density).toInt()
 
-    fun show() {
+    fun show(): android.app.AlertDialog {
         val effects = pipeline.availableFilters().sortedBy { it.title }
+        val presetStore = FxPipelinePresetStore(context, pipeline)
+        val builtIns = FxEffectPipeline.builtInPresets()
+        var presets = builtIns + presetStore.load()
+        var selectedPresetIndex = presets.indexOfFirst { pipeline.matchesPreset(it.snapshot) }
+            .takeIf { it >= 0 } ?: presets.size
+        var refreshingPresetPicker = false
+        val presetPicker = styledDropdown(
+            choices = presets.map { it.name } + "Current chain",
+            selectedPosition = selectedPresetIndex,
+            contentDescription = "Choose a visualization preset",
+        )
+        val deletePresetButton = Button(context).apply {
+            text = "Delete"
+            isAllCaps = false
+            setTextColor(PRIMARY_TEXT)
+        }
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(14))
@@ -49,34 +68,121 @@ internal class FxPipelineEditor(
         val chainTitle = sectionTitle("Effect chain")
 
         content.addView(TextView(context).apply {
-            text = "Select an effect, edit its parameters, move it, or delete it. Add effect appends a stage."
+            text = "Insert any generator or filter at any position. Use Properties, move, or remove on each item."
             textSize = 12f
             setTextColor(SECONDARY_TEXT)
         }, matchWrap().apply { bottomMargin = dp(10) })
+        content.addView(sectionTitle("Visualization preset"), matchWrap().apply { bottomMargin = dp(5) })
+        content.addView(spinnerRow(presetPicker), matchWrap())
+        val presetActions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val savePresetButton = Button(context).apply {
+            text = "Save current chain"
+            isAllCaps = false
+            setTextColor(PRIMARY_TEXT)
+        }
+        presetActions.addView(savePresetButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        presetActions.addView(deletePresetButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginStart = dp(4) })
+        content.addView(presetActions, matchWrap().apply { topMargin = dp(4); bottomMargin = dp(12) })
+
+        content.addView(Switch(context).apply {
+            text = "Random preset every song"
+            textSize = 13f
+            setTextColor(PRIMARY_TEXT)
+            isChecked = presetStore.randomizePerTrack()
+            setOnCheckedChangeListener { _, enabled -> presetStore.setRandomizePerTrack(enabled) }
+        }, matchWrap().apply { bottomMargin = dp(12) })
+
+        content.addView(Switch(context).apply {
+            text = "Onset diagnostics overlay"
+            textSize = 13f
+            setTextColor(PRIMARY_TEXT)
+            isChecked = showOnsetDiagnostics
+            setOnCheckedChangeListener { _, enabled -> onDiagnosticsChanged(enabled) }
+        }, matchWrap().apply { bottomMargin = dp(12) })
+
+        content.addView(sectionTitle("Audio input gain"), matchWrap().apply { bottomMargin = dp(3) })
+        content.addView(TextView(context).apply {
+            text = "Manual gain scales audio levels sent to audio-reactive effects. Auto gain adds smooth level normalization."
+            textSize = 12f
+            setTextColor(SECONDARY_TEXT)
+        }, matchWrap().apply { bottomMargin = dp(4) })
+        var updatingPresetControls = false
+        val autoGainSwitch = Switch(context).apply {
+            text = "Auto gain"
+            textSize = 13f
+            setTextColor(PRIMARY_TEXT)
+            isChecked = pipeline.autoGain()
+        }
+        content.addView(autoGainSwitch, matchWrap())
+        val gainLabel = TextView(context).apply {
+            textSize = 12f
+            setTextColor(PRIMARY_TEXT)
+        }
+        val gainSlider = SeekBar(context).apply {
+            max = 400
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            thumbTintList = ColorStateList.valueOf(ACCENT)
+            progress = (pipeline.audioGain() * 100f).roundToInt().coerceIn(0, max)
+        }
+        fun markCustomPreset() {
+            selectedPresetIndex = presets.size
+            presetPicker.setSelection(selectedPresetIndex, false)
+            deletePresetButton.isEnabled = false
+            deletePresetButton.alpha = .38f
+        }
+        fun renderGain(progress: Int, apply: Boolean) {
+            val value = progress.coerceIn(0, 400) / 100f
+            gainLabel.text = "Manual gain  ${String.format(Locale.US, "%.2f", value)}×"
+            if (apply) {
+                pipeline.setAudioGain(value)
+                markCustomPreset()
+                onGraphChanged()
+            }
+        }
+        renderGain(gainSlider.progress, false)
+        gainSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) = renderGain(progress, fromUser)
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+        fun syncGainControls() {
+            updatingPresetControls = true
+            autoGainSwitch.isChecked = pipeline.autoGain()
+            gainSlider.progress = (pipeline.audioGain() * 100f).roundToInt().coerceIn(0, 400)
+            renderGain(gainSlider.progress, false)
+            updatingPresetControls = false
+        }
+        content.addView(gainLabel, matchWrap())
+        content.addView(gainSlider, matchWrap().apply { bottomMargin = dp(12) })
         content.addView(chainTitle, matchWrap().apply { bottomMargin = dp(6) })
         content.addView(chainContainer, matchWrap())
         content.addView(addContainer, matchWrap().apply { topMargin = dp(8) })
 
-        fun commitGraph() = onGraphChanged()
+        var renderPresetPicker: (() -> Unit)? = null
+        fun commitGraph(markCustom: Boolean = true) {
+            if (markCustom) markCustomPreset()
+            onGraphChanged()
+        }
 
         lateinit var renderAddDropdown: () -> Unit
         fun renderChain() {
             chainContainer.removeAllViews()
             val selected = pipeline.currentEffects()
-            chainTitle.text = "Effect chain (${selected.size}/${FxEffectPipeline.MAX_STAGES})"
+            chainTitle.text = "Effect chain (${selected.size} items)"
             if (selected.isEmpty()) {
                 chainContainer.addView(TextView(context).apply {
-                    text = "No effects — artwork passes through."
+                    text = "No chain items are active. Add a generator to create a visual layer."
                     textSize = 13f
                     setTextColor(SECONDARY_TEXT)
                     setPadding(dp(4), dp(8), dp(4), dp(8))
                 }, matchWrap())
             }
             selected.forEachIndexed { index, effectId ->
-                val selectedIndex = effects.indexOfFirst { it.id == effectId }.coerceAtLeast(0)
-                val descriptor = effects[selectedIndex]
+                val rowEffects = effects
+                val selectedIndex = rowEffects.indexOfFirst { it.id == effectId }.coerceAtLeast(0)
+                val descriptor = rowEffects[selectedIndex]
                 val spinner = styledDropdown(
-                    choices = effects.map { "${index + 1}. ${it.title}" },
+                    choices = rowEffects.map { "${index + 1}. ${chainItemLabel(it)}" },
                     selectedPosition = selectedIndex,
                     contentDescription = "Effect ${index + 1}: ${descriptor.title}",
                 )
@@ -84,9 +190,9 @@ internal class FxPipelineEditor(
                     override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                     override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                         if (position == selectedIndex) return
-                        val replacement = effects.getOrNull(position)?.id ?: return
-                        pipeline.replaceStage(index, replacement)
-                        commitGraph()
+                        val replacement = rowEffects.getOrNull(position)?.id ?: return
+                        val failure = runCatching { pipeline.replaceStage(index, replacement) }.exceptionOrNull()
+                        if (failure == null) commitGraph() else showChainError(failure)
                         renderChain()
                     }
                 }
@@ -98,17 +204,17 @@ internal class FxPipelineEditor(
                 row.addView(spinnerRow(spinner), LinearLayout.LayoutParams(0, dp(48), 1f).apply {
                     marginEnd = dp(2)
                 })
-                row.addView(iconButton("✏️", "Edit ${descriptor.title}") {
-                    showStageEditor(index, descriptor, ::commitGraph)
+                row.addView(iconButton("⚙️", "Properties for ${descriptor.title}") {
+                    showStageEditor(index, descriptor) { commitGraph() }
                 }, iconLayoutParams())
                 row.addView(iconButton("⬆️", "Move ${descriptor.title} up", enabled = index > 0) {
-                    pipeline.moveStage(index, index - 1)
-                    commitGraph()
+                    val failure = runCatching { pipeline.moveStage(index, index - 1) }.exceptionOrNull()
+                    if (failure == null) commitGraph() else showChainError(failure)
                     renderChain()
                 }, iconLayoutParams())
                 row.addView(iconButton("⬇️", "Move ${descriptor.title} down", enabled = index < selected.lastIndex) {
-                    pipeline.moveStage(index, index + 1)
-                    commitGraph()
+                    val failure = runCatching { pipeline.moveStage(index, index + 1) }.exceptionOrNull()
+                    if (failure == null) commitGraph() else showChainError(failure)
                     renderChain()
                 }, iconLayoutParams())
                 row.addView(iconButton("🗑️", "Delete ${descriptor.title}", destructive = true) {
@@ -119,50 +225,169 @@ internal class FxPipelineEditor(
                 chainContainer.addView(row, matchWrap().apply { bottomMargin = dp(8) })
             }
             renderAddDropdown()
+            renderPresetPicker?.invoke()
         }
 
         renderAddDropdown = {
             addContainer.removeAllViews()
-            val addChoices = listOf("＋ Add effect…") + effects.map { it.title }
+            val selectedEffects = pipeline.currentEffects()
+            val addEffects = effects
+            val insertionChoices = (0..selectedEffects.size).map { insertionIndex ->
+                when {
+                    insertionIndex == 0 -> "At start"
+                    insertionIndex == selectedEffects.size -> "At end"
+                    else -> "Before ${insertionIndex + 1}. ${chainItemLabel(effects.first { it.id == selectedEffects[insertionIndex] })}"
+                }
+            }
+            val positionSpinner = styledDropdown(
+                choices = insertionChoices,
+                selectedPosition = selectedEffects.size,
+                contentDescription = "Choose where to insert a chain item",
+            )
+            addContainer.addView(spinnerRow(positionSpinner), matchWrap())
+            val addChoices = listOf("＋ Insert item…") + addEffects.map(::chainItemLabel)
             val addSpinner = styledDropdown(
                 choices = addChoices,
                 selectedPosition = 0,
                 promptPosition = 0,
-                isEnabled = pipeline.currentEffects().size < FxEffectPipeline.MAX_STAGES,
-                contentDescription = "Add an effect to the chain",
+                isEnabled = true,
+                contentDescription = "Insert a generator or filter into the chain",
             )
             addSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                     if (position == 0) return
-                    val effect = effects.getOrNull(position - 1) ?: return
-                    pipeline.addStage(effect.id)
-                    commitGraph()
+                    val insertionIndex = positionSpinner.selectedItemPosition.coerceIn(0, selectedEffects.size)
+                    val effect = addEffects.getOrNull(position - 1) ?: return
+                    val failure = runCatching { pipeline.insertStage(insertionIndex, effect.id) }.exceptionOrNull()
+                    if (failure == null) commitGraph() else showChainError(failure)
                     renderChain()
                 }
             }
             addContainer.addView(spinnerRow(addSpinner, prompt = true), matchWrap())
-            if (pipeline.currentEffects().size >= FxEffectPipeline.MAX_STAGES) {
-                addContainer.addView(TextView(context).apply {
-                    text = "Maximum of ${FxEffectPipeline.MAX_STAGES} effects"
-                    textSize = 11f
-                    setTextColor(SECONDARY_TEXT)
-                    setPadding(dp(10), dp(4), 0, 0)
-                }, matchWrap())
+        }
+
+        fun updateDeleteButton() {
+            val canDelete = selectedPresetIndex in builtIns.size until presets.size
+            deletePresetButton.isEnabled = canDelete
+            deletePresetButton.alpha = if (canDelete) 1f else .38f
+        }
+
+        renderPresetPicker = {
+            refreshingPresetPicker = true
+            val saved = presets.drop(builtIns.size)
+            val labels = builtIns.map { builtIn ->
+                if (saved.any { it.name.equals(builtIn.name, ignoreCase = true) }) "${builtIn.name} (built-in)" else builtIn.name
+            } + saved.map { it.name } + "Current chain"
+            presetPicker.adapter = FxChoiceAdapter(labels, destructivePosition = null, promptPosition = null)
+            presetPicker.setSelection(selectedPresetIndex, false)
+            updateDeleteButton()
+            presetPicker.post { refreshingPresetPicker = false }
+        }
+
+        presetPicker.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (refreshingPresetPicker || position != presetPicker.selectedItemPosition || position == selectedPresetIndex) return
+                val preset = presets.getOrNull(position)
+                if (preset != null) {
+                    val failure = runCatching { pipeline.restore(preset.snapshot) }.exceptionOrNull()
+                    if (failure != null) {
+                        showChainError(failure)
+                        renderPresetPicker?.invoke()
+                        return
+                    }
+                    syncGainControls()
+                    commitGraph(markCustom = false)
+                    renderChain()
+                }
+                selectedPresetIndex = position
+                updateDeleteButton()
             }
         }
 
+        autoGainSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!updatingPresetControls) {
+                pipeline.setAutoGain(enabled)
+                markCustomPreset()
+                onGraphChanged()
+            }
+        }
+        savePresetButton.setOnClickListener {
+            val nameInput = android.widget.EditText(context).apply {
+                hint = "Preset name"
+                setSingleLine(true)
+                setTextColor(PRIMARY_TEXT)
+                setHintTextColor(SECONDARY_TEXT)
+            }
+            val inputHost = LinearLayout(context).apply {
+                setPadding(dp(20), dp(6), dp(20), dp(2))
+                addView(nameInput, matchWrap())
+            }
+            ThemeManager.createDialogBuilder(context)
+                .setTitle("Save visualization preset")
+                .setView(inputHost)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", null)
+                .create()
+                .also { dialog ->
+                    dialog.setOnShowListener {
+                        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                            val name = nameInput.text.toString()
+                            val failure = runCatching { presetStore.save(name, pipeline.snapshot()) }.exceptionOrNull()
+                            if (failure != null) {
+                                showChainError(failure)
+                            } else {
+                                presets = builtIns + presetStore.load()
+                                selectedPresetIndex = presets.indexOfLast { it.name.equals(name.trim(), ignoreCase = true) }
+                                    .takeIf { it >= builtIns.size } ?: presets.size
+                                renderPresetPicker?.invoke()
+                                Toast.makeText(context, "Visualization preset saved", Toast.LENGTH_SHORT).show()
+                                dialog.dismiss()
+                            }
+                        }
+                    }
+                    dialog.show()
+                }
+        }
+        deletePresetButton.setOnClickListener {
+            if (selectedPresetIndex !in builtIns.size until presets.size) return@setOnClickListener
+            val name = presets[selectedPresetIndex].name
+            ThemeManager.createDialogBuilder(context)
+                .setTitle("Delete visualization preset")
+                .setMessage("Delete ‘$name’ from saved presets?")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete") { _, _ ->
+                    presetStore.delete(name)
+                    presets = builtIns + presetStore.load()
+                    selectedPresetIndex = presets.size
+                    renderPresetPicker?.invoke()
+                }
+                .show()
+        }
+
+        renderPresetPicker?.invoke()
         renderChain()
         val scroll = ScrollView(context).apply {
             addView(content)
             isFillViewport = true
             setBackgroundColor(BACKGROUND)
         }
-        ThemeManager.createDialogBuilder(context)
+        return ThemeManager.createDialogBuilder(context)
             .setTitle("FX pipeline editor")
             .setView(scroll)
             .setPositiveButton("Done", null)
             .show()
+    }
+
+    private fun showChainError(failure: Throwable) {
+        Toast.makeText(context, failure.message ?: "Unable to update the effect chain.", Toast.LENGTH_LONG).show()
+    }
+
+    private fun chainItemLabel(descriptor: FxEffectDescriptor): String = when (descriptor.category) {
+        FxEffectCategory.GENERATOR -> "Generator · ${descriptor.title}"
+        FxEffectCategory.TRANSFORMER, FxEffectCategory.DISPLAY -> "Filter · ${descriptor.title}"
+        FxEffectCategory.COMPOSITOR -> descriptor.title
     }
 
     private fun showStageEditor(index: Int, descriptor: FxEffectDescriptor, onChanged: () -> Unit) {
@@ -197,11 +422,9 @@ internal class FxPipelineEditor(
                     FxParameterType.ENUM -> addEnumParameter(
                         content, index, parameter, value as FxParameterValue.EnumValue, onChanged,
                     )
-                    FxParameterType.VECTOR -> content.addView(TextView(context).apply {
-                        text = "${prettyName(parameter.name)}: vector editor is not available yet."
-                        textSize = 12f
-                        setTextColor(SECONDARY_TEXT)
-                    }, matchWrap().apply { bottomMargin = dp(8) })
+                    FxParameterType.VECTOR -> addVectorParameter(
+                        content, index, parameter, value as FxParameterValue.VectorValue, onChanged,
+                    )
                 }
             }
         }
@@ -263,6 +486,74 @@ internal class FxPipelineEditor(
         })
         parent.addView(label, matchWrap())
         parent.addView(seek, matchWrap().apply { bottomMargin = dp(8) })
+    }
+
+    private fun addVectorParameter(
+        parent: LinearLayout,
+        index: Int,
+        parameter: FxParameterDescriptor,
+        initial: FxParameterValue.VectorValue,
+        onChanged: () -> Unit,
+    ) {
+        val minimum = parameter.minimum ?: 0f
+        val maximum = parameter.maximum ?: 1f
+        if (maximum <= minimum || initial.values.isEmpty()) return
+        parent.addView(TextView(context).apply {
+            text = "${prettyName(parameter.name)} — ${parameter.description}"
+            textSize = 12f
+            setTextColor(PRIMARY_TEXT)
+        }, matchWrap().apply { bottomMargin = dp(3) })
+        val channelNames = when (parameter.name) {
+            "grayscaleTint", "color", "afterglowColor" -> listOf("Red", "Green", "Blue", "Alpha")
+            "start", "end" -> listOf("X", "Y")
+            else -> emptyList()
+        }
+        initial.values.forEachIndexed { component, initialValue ->
+            val valueLabel = TextView(context).apply {
+                textSize = 11f
+                setTextColor(SECONDARY_TEXT)
+                gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            }
+            val title = TextView(context).apply {
+                text = channelNames.getOrNull(component) ?: "Component ${component + 1}"
+                textSize = 11f
+                setTextColor(PRIMARY_TEXT)
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val steps = 100
+            val seek = SeekBar(context).apply {
+                max = steps
+                progressTintList = ColorStateList.valueOf(ACCENT)
+                thumbTintList = ColorStateList.valueOf(ACCENT)
+                progress = (((initialValue - minimum) / (maximum - minimum)) * steps).roundToInt().coerceIn(0, steps)
+            }
+            fun render(progress: Int, apply: Boolean) {
+                val value = minimum + (maximum - minimum) * progress / steps
+                valueLabel.text = String.format(Locale.US, "%.2f", value)
+                if (apply) {
+                    val current = pipeline.stageParameters(index).getValue(parameter.name) as FxParameterValue.VectorValue
+                    val values = current.values.toMutableList()
+                    values[component] = value
+                    pipeline.updateStageParameter(index, parameter.name, FxParameterValue.VectorValue(values))
+                    onChanged()
+                }
+            }
+            render(seek.progress, false)
+            seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) = render(progress, fromUser)
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(title, LinearLayout.LayoutParams(dp(56), dp(40)))
+                addView(seek, LinearLayout.LayoutParams(0, dp(40), 1f))
+                addView(valueLabel, LinearLayout.LayoutParams(dp(42), dp(40)))
+            }
+            parent.addView(row, matchWrap().apply { bottomMargin = dp(2) })
+        }
+        parent.addView(View(context), LinearLayout.LayoutParams(1, dp(6)))
     }
 
     private fun addBooleanParameter(

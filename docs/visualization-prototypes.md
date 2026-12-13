@@ -1,127 +1,138 @@
 # Visualization prototypes and FX pipeline
 
-Infinimedia keeps a small set of player-owned visualization prototypes and now
-hosts a reusable effects graph from libinfinifx. The app owns presentation,
-bitmap sources, metadata adaptation, and GLES lifecycle; the library owns
-reusable effects and graph execution.
+Infinimedia keeps player-owned visualizer prototypes and hosts a reusable
+libinfinifx graph for audio artwork. The app owns presentation, bitmap input,
+audio metadata adaptation, and GLES lifecycle; the library owns reusable
+filters, generators, graph execution, and per-node simulation state.
 
 ## Retained prototypes
 
-- `VisualizerView` remains the segmented 16-band spectrum prototype in the
-  player console and classic Winamp modes. In the standard audio-artwork pane,
-  a full-width instance is anchored to the pane's bottom edge and remains visible
-  until an InfiniFX frame successfully swaps to the TextureView surface, then
-  returns if rendering fails. Its quiet baseline stays visible before audio
-  analysis arrives; the metadata label overlays it at lower left. An effect graph
-  failure retries a minimal lightning-only libinfinifx graph; diagnostics record
-  the original error, surface readiness, and successful frame swaps.
+- `VisualizerView` remains in the player console and classic Winamp modes. It is
+  not drawn over or underneath the audio artwork graph.
 - `WinampMainWindowView` can switch among spectrum, oscilloscope, and VU modes.
-- `RealAudioVisualizerBridge` reads decoded PCM through libinfinisound's shared
-  analyzer. The views do not decode or analyze audio independently.
-- Album artwork, still and animated images, video, ANSI output, and ANSI Music
-  retain their existing media-presentation paths.
+- `RealAudioVisualizerBridge` exposes the existing decoded-PCM analyzer data;
+  these views do not decode or analyze audio independently.
+- Static images, animated images, video, ANSI output, and ANSI Music continue
+  through their existing presentation paths. They do not use this FX graph.
 
 ## libinfinifx host pipeline
 
-`modules/viewer-audio` pins libinfinifx through `dependencies.lock.json` and
-includes its source checkout as a standalone Gradle composite build. The
-app-owned `FxArtworkView` is a `TextureView` with a private EGL/GLES 3 render
-thread. It uploads a caller-owned bitmap to `GL_TEXTURE_2D`, supplies monotonic
-timing and source/destination geometry, and renders into the TextureView surface.
-TextureView participates in normal Android child ordering, so the processed
-artwork can sit between the underlying album-art ImageView and the existing
-title/spectrum overlays. The spectrum fallback is hidden only after the first
-successful `eglSwapBuffers`. This replaces a SurfaceView configured as a media
-overlay, whose special surface z-order could place it behind ordinary content
-in the host window ([Android SurfaceView documentation](https://developer.android.com/reference/android/view/SurfaceView)). If an image-effect graph fails while lightning is in the chain, the host retries that generator alone through libinfinifx and logs the original error. The original artwork remains visible underneath the transparent output; the full-width segmented spectrum fallback stays available until a rendered frame has successfully swapped and returns if the configured graph and any eligible lightning-only retry fail.
+`modules/viewer-audio` pins libinfinifx in `dependencies.lock.json` and includes
+the source checkout as a standalone Gradle composite. The app-owned
+`FxArtworkView` uploads audio artwork as an input texture and renders graph
+output into a transparent TextureView. The artwork is read only by an explicit
+`generator:image` stage; there is no implicit album-art source in the audio
+chain. Media does not capture the visible screen or system wallpaper. The
+player window is opaque. A host that supplies a current-screen snapshot can use libinfinifx's generic source
+fallback, but Media does not currently supply one.
 
-The FxEffectPipeline executes an ordered user-editable chain. Its default order
-is timestamp-animated, tempo-smoothed distort:rotozoom, display:crt, then
-distort:water-refraction, followed by generator:lightning-spectrum. The FX
-editor lists available filters and every active chain item as a dark dropdown. Each
-stage also has ✏️ edit, ⬆️ up, ⬇️ down, and 🗑️ delete buttons. Edit opens controls
-generated from the effect's parameter descriptors; Add effect appears below the chain. The chain may
-contain zero through twelve items, and its selection persists when the playlist
-changes. Every image filter, including kaleidoscope, consumes the immediately
-preceding chain stage's output; only the first stage receives the original source
-image. Fire and lightning are generator stages explicitly alpha-composited over
-the accumulated image at their chain position. Lightning spectrum is included
-last by default and can be replaced or deleted. An empty chain is a source
-bypass and has no hidden lightning stage.
+The first preset, **Audio Line Art**, is also the fresh default:
+`generator:parametric-curve → generator:oscilloscope →
+generator:lightning-spectrum → distort:rotozoom → distort:kaleidoscope`.
+Manual gain starts at 1.0×; optional Auto gain smoothly normalizes audio
+metadata sent to reactive effects. Named presets save stage IDs, parameters, and
+gain settings in private app storage. Generators after the first output are
+alpha-composited at their chain position; filters consume the current chain
+output. The UI allows insertion and replacement at any slot, but a filter
+before the first generator is currently omitted when Media builds the render
+graph. There is no arbitrary 12-stage app cap; the chain list allows up to 64
+items, subject to the expanded graph's 64-node and 128-connection limits. Repeated image
+generators share `widthScale`.
 
-The default chain is rotozoom, CRT, water refraction, and lightning spectrum.
-Available options include pass-through, CRT, LCD, rotozoom, kaleidoscope, water
-refraction, heat ripple, fire, and lightning spectrum. Graph validation and the renderer's effect contracts
-remain in libinfinifx; UI and selection state are app-owned. The editor also
-controls lightning gain, height, width (default 100%), tendrils, speed, glow, and
-idle baseline, applying changes to the active graph as the controls move.
+The image generator is app-owned. Its Properties slider sets image width to
+0.1–1.0 of output width. The image is centered and sampled once; height follows
+the bitmap aspect ratio, with vertical center-cropping if it exceeds the output
+bounds. Album art appears in the graph only through this stage. The player-owned
+metadata card is a separate UI overlay above the graph.
 
-The lightning branch covers the output width and height by default and draws
-only antialiased lightning paths: there are no filled rectangular bar bodies.
-Each frequency slot selects from up to eight popular artwork colors. The app
-samples the bitmap on a deterministic 32×32 grid, quantizes RGB to six bits
-total (two bits per channel), merges duplicate bins, averages colors within
-each bin, and orders the palette by sample count. Present zero-valued bands have
-zero height; the low autonomous baseline is used only when band data is missing.
-The segmented prototype is full-width and keeps a quiet baseline only while
-there is no successful GL frame or after a render error. When GL rendering is
-available, the fallback view is hidden and its animation/data updates stop; it
-returns only if GL becomes unavailable.
+The FX editor lists the library's selectable filters and generators plus
+`generator:image`. This currently includes `generator:text-scroller`, but the
+Media frame adapter does not yet provide the `FxTextInput` it requires, so that
+stage cannot render successfully. The built-in `composite:blend` is also not
+listed; Media automatically composites generator outputs at their chain slot.
 
-Tapping the visual pane reveals EDIT FX beside the full-screen button for the
-same four-second overlay window.
-Renderer status, band levels, and errors are recorded in the app
-DiagnosticLog under audio.fx.*. Effect IDs and parameter schemas come from
-libinfinifx.
+Fullscreen media uses a black backdrop. The windowed player uses the active
+app theme. The FX texture retains alpha for compositing within the opaque
+player window.
 
-Fullscreen visual mode stays active when the current song changes to another
-queue item. It exits when the queue is cleared or the user leaves fullscreen.
-The selected track's artwork and metadata update inside the retained fullscreen
-host.
+The library options include pass-through, CRT, LCD, rotozoom, kaleidoscope,
+water refraction, heat ripple, fire, lightning spectrum, beat lightning, lightning bolt, audio oscilloscope,
+audio parametric curve, plasma, and text scroller. Media forwards existing PCM
+bands, VU levels, up to 128 signed waveform samples, BPM estimates, and onset
+events through immutable audio metadata; InfiniFX performs no audio capture or
+analysis.
+
+All three lightning generators share a seeded, branching channel. A dim stepped
+leader grows toward the destination, a bright return stroke travels back along
+the channel, and the channel fades into a colored afterglow. The spectrum uses
+the artwork palette and lets silent bands fade out when `idleHeight` is zero.
+Beat lightning chooses new endpoints on timestamped spectral attacks. Its
+Properties expose sensitivity, cooldown, and strength response. The Rainbow
+Lightning preset color-cycles the kaleidoscope output before adding a second
+bolt layer in its natural colors. The
+standalone bolt offers fixed endpoints and a repeat interval.
+
+The FX editor opens from the visual pane beside the full-screen button. Saved
+preset management and manual/automatic gain controls are implemented. The
+current integration build and its validation limits are recorded at the end of
+this page.
+
+### InfiniMedia-specific visualizer ideas
+
+These are host-layer mappings and presentation choices. The shared shader library receives generic textures, normalized audio snapshots, parameters, and channels.
+
+- Offer music-oriented presets that map the existing 16-band spectrum, RMS, onset events, tempo, and beat phase onto generic generators such as parametric curves, plasma, radial spectrum, particles, and spectrograms.
+- Let the host extract colors from the current artwork and send them through generic palette channels. A library shader consumes color values without knowing where they came from.
+- Add an optional artwork-palette aura or color-field preset, built from supplied palette values rather than an implicit artwork input.
+- Keep title, artist, album, and playback-position displays as host-owned overlays or metadata generators. Image filters continue to operate only on their explicitly connected image input.
+- Offer visualizer-specific compositions such as plasma → kaleidoscope → CRT, parametric curves → rotozoom, and an explicit artwork-image generator layered over a generated scene.
+- For XY scope and stereo-orbit presets, provide a bounded left/right PCM sample window in the host adapter; normalized spectrum bands alone do not contain waveform phase detail.
 
 ### Artwork and metadata composition
 
-The album-art ImageView and the FX frame both use center-crop geometry, so the
-art fills the entire visual pane while retaining its aspect ratio. For a square
-image on a 16:9 pane, fitting the image to pane width places its centered top at
-Y = -7/32 pane-width; the visible source crop removes 7/32 from both vertical
-edges. This crop is passed in FxFrameInput.geometry.contentRect, so graph output
-and source presentation show the same centered region. ArtworkCropGeometryTest
-locks this mapping.
+Static still-image presentation uses a separate center-crop ImageView; its
+`ArtworkCropGeometry` helper and `ArtworkCropGeometryTest` cover that path. Audio
+artwork is different: the FX image generator uses `widthScale` to set display
+width, preserves the source ratio, and center-crops vertical overflow when the
+computed height exceeds the graph output. The crop is represented in frame
+geometry so downstream filters process the same displayed image.
 
 The MTV-style metadata label is a player-owned child overlay outside the FX
 graph. Audio metadata uses five rows in this order: artist, quoted track title,
 album, record company, and producer. All rows use the same font; missing label
 or producer metadata is an empty row. When no actual metadata is present, the
-filename is shown alone. The current metadata readers provide artist/title/album;
-record company and producer are optional AudioTrack fields and remain blank
-until a source supplies them. The label is brought above the GPU artwork and
-spectrum layers and does not shrink the graph's full-pane viewport. Its black
-background is approximately 15% opaque. For audio with a known duration longer than 22 seconds, it remains
-visible through 10 seconds, fades out during seconds 10–11, and fades in during
-the final 11–10 seconds. A backward seek recomputes opacity from playhead time.
-Short tracks keep the label visible because the hide and end-fade windows would
-overlap. With unknown duration it fades out after 10 seconds and stays hidden.
+filename is shown alone. A square album-art thumbnail precedes the text and
+matches the rendered text block's height. Artwork and text share the same
+container and fade schedule, so they appear and disappear together. The current metadata
+readers provide artist/title/album; record company and producer are optional
+AudioTrack fields and remain blank until a source supplies them. The label is
+brought above the GPU artwork and spectrum layers and does not shrink the graph's
+full-pane viewport. Its black background is approximately 15% opaque. For audio
+with a known duration longer than 22 seconds, it remains visible through 10
+seconds, fades out during seconds 10–11, and fades in during the final 11–10
+seconds. A backward seek recomputes opacity from playhead time. Short tracks
+keep the label visible because the hide and end-fade windows would overlap. With
+unknown duration it fades out after 10 seconds and stays hidden.
 
 The host maps the existing smoothed 16 spectrum bands to normalized low/mid/high
 energy and uses the existing VU RMS/peak values. libinfinisound estimates tempo
-from the low-band envelope and emits uniquely numbered low-band transient
-events through the same analysis stream. Rotozoom and kaleidoscope integrate
-their own rotation phases from monotonic frame timestamps. Tempo scales their
-configured rates within bounded limits; transient events can pulse rotozoom and
-optional modulation affects kaleidoscope. This lightweight estimate is not a
-beat-grid or musical downbeat detector. The adapter maps event IDs and timestamps
-into FxAudioEvent, whose per-node cursor prevents replay when a metadata snapshot
-is reused. Missing or
-stale audio metadata leaves autonomous effects animated and audio-only
-modulation at its neutral value.
+from the low-band envelope for continuous modulation. The spectral onset
+detector supplies independent timestamped events. Rotozoom and kaleidoscope integrate
+their own rotation phases from monotonic frame timestamps. Rotozoom keeps its
+configured rotation speed; the host integrates estimated BPM over playback-position
+deltas to create a smooth tempo phase for zoom pulses. The phase follows tempo
+but does not identify the track's exact downbeat. When tempo is unavailable,
+rotozoom falls back to a smoothed low-frequency energy envelope. Transient events
+remain available to other effects through FxAudioEvent. Missing or stale metadata
+leaves autonomous effects animated and audio modulation at its neutral value.
 
-FX currently runs for audio artwork and static image bitmaps. Video remains on
-its existing playback renderer because its current output uses
-`GL_TEXTURE_EXTERNAL_OES`; libinfinifx currently accepts `GL_TEXTURE_2D` only.
-Animated image, ANSI, and ANSI Music also bypass the FX overlay. These paths
-remain on their existing renderers; the library is packaged as an app dependency
-and does not need a separate Android application installation.
+FX currently runs for audio artwork bitmaps only. Static still images use the
+existing center-crop ImageView. Video remains on its existing playback renderer
+because its current output uses `GL_TEXTURE_EXTERNAL_OES`; libinfinifx currently
+accepts `GL_TEXTURE_2D` only. Animated image, ANSI, and ANSI Music also bypass
+the FX graph. These paths remain on their existing renderers; the library is
+packaged as an app dependency and does not need a separate Android application
+installation.
 
 ## Removed simulation
 
@@ -153,15 +164,37 @@ composition, frame rate, and thermal behavior have **not been verified on an
 Android device**. See [app architecture](architecture.md) and the
 [libinfinifx effect guide](https://github.com/infiniforge/libinfinifx/blob/main/docs/effects.md).
 
-On 2026-11-21, after changing the editor to a tap-revealed overlay and keeping a
-full-width spectrum fallback until a successful EGL buffer swap, the same
-standalone command `./build.sh --no-daemon --max-workers=1 --console=plain`
-completed successfully again and passed all 121 JVM tests. It rebuilt
-`InfiniMedia-debug.apk`. `adb devices -l` still reports no attached device, so
-this build is not visual device acceptance. The supplied prior diagnostic bundle
-contains no `audio.fx.*` render records; the current build records source size,
-surface availability/destruction, skipped render inputs, errors, and successful
-swaps to make the next capture actionable.
+On 2026-11-21, the segmented spectrum view was used as a fallback underneath
+the FX surface until a successful EGL buffer swap. That historical fallback was
+later removed from the audio artwork pane; `VisualizerView` remains in the
+player console. The 2026-11-21 build and its 121 passing JVM tests are retained
+below as historical evidence. Current FX rendering records source size, surface
+availability/destruction, skipped render inputs, errors, and successful swaps.
+
+### Onset analysis and diagnostics
+
+The previous bridge selected 30 Hz display-sized PCM excerpts and inferred
+lightning hits from bass differences. It could discard attacks between
+excerpts and assigned event time at callback delivery. The renderer also
+inferred extra hits from tempo and applied a fixed 165 ms strike interval.
+
+The new detector analyzes contiguous PCM in roughly 21 ms Hann windows with a
+quarter-window hop. It reuses Sound’s FFT, combines stereo power, and computes
+positive frequency-whitened log flux with independently adaptive thresholds
+across ten bands. It combines simultaneous spectral coverage with the strongest
+local rise, so isolated kicks and hats can contribute. A local peak and a
+short detector retrigger interval prevent repeat detections of the same attack.
+The separate FX policy controls each layer’s sensitivity and strike cooldown.
+A strong hit changes endpoint reach and brightness through the existing shader.
+
+Turn on **Onset diagnostics overlay** in the FX editor. The plot shows the
+last three seconds at the presentation clock, with blue flux, yellow coverage,
+and white onset markers. Green and red marks show independent accept/reject
+decisions from lightning. The band bars show flux and adaptive threshold
+ticks. The clock label and last decision identify fallback timing and late
+deliveries. Android’s audio timestamp and one display refresh provide the
+handset timing estimate. Bluetooth route delays, GPU/compositor timing, and
+receiver playback still require device measurements.
 
 ### Latest build checkpoint — 2026-11-21
 
@@ -224,14 +257,13 @@ PASS: `./build.sh --max-workers=1 --console=plain` completed after resolving the
 pinned source dependencies, assembled `InfiniMedia-debug.apk`, and passed all
 129 viewer-audio JVM tests (0 failures). `adb devices -l` reports no connected
 device. Shader-driver compilation, zero-band pixels, visual width, and runtime
-rotozoom smoothness remain **not verified on device**. The library checkout
-separately passed its portable/GLES tests, AAR/sample build, and 12-stage GLSL
-syntax validation at this commit.
+rotozoom smoothness remain **not verified on device**. The library checkout separately passed its portable/GLES tests, AAR/sample
+build, and GLSL syntax validation for 12 shader stages at this commit.
 
 
 ### Full-output artwork-palette lightning — 2026-11-21
 
-The current graph defaults to 100% of the image width and height. The lightning
+At that checkpoint, the graph defaulted to 100% of the image width and height. The lightning
 generator draws outlined electric paths only, with no filled rectangular bars.
 Its procedural lightning evolves at 20× real time. The current treatment uses
 thin antialiased lines with seeded-random tendrils. Outline colors cycle through
@@ -241,7 +273,7 @@ extraction remains an app-owned operation. `FxArtworkView` resumes rendering
 when reattached after fullscreen reparenting, ignores stale SurfaceTexture
 destroy callbacks, and retries transient EGL lifecycle failures with bounded
 backoff. Gain is linear by default to preserve the full normalized band range,
-and present zero values remain zero height.
+and present zero values remained zero height at that library revision.
 
 The app pins libinfinifx commit `0d62f0bd132974a61e81e82a52e183150db76dec`.
 PASS: `python3 scripts/fetch-dependencies.py --check` verified all pinned
@@ -361,3 +393,11 @@ GL path is unavailable. The image graph is sequential: each transformer reads
 the output of its prior chain item, so Kaleidoscope transforms the preceding
 effect's result rather than independently sampling the original artwork.
 `FxPipelineTest` covers that connection.
+
+### Current integration checkpoint — 2026-12-08
+
+InfiniMedia's dependency lock pins libinfinifx commit
+`a32a67e68410844165e9885e8a2f58147ec8460e`. The standalone library Kotlin/AAR
+build and the full Media `:assembleDebug` build passed. No unit tests or separate
+GLSL source syntax check were run for the heat-ripple update. No device was
+connected; shader-driver compilation and visual acceptance remain pending.

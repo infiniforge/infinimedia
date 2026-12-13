@@ -31,6 +31,16 @@ class UnreadablePlaylistTest {
         assertEquals(2, nextCastTrackIndex(tracks, 2, RepeatMode.ONE))
         assertNull(nextCastTrackIndex(tracks, 1, RepeatMode.ONE))
     }
+    @Test fun castVideoSelectionRequiresScreenAndSupportedContainer() {
+        val tracks = listOf(track("first"),
+            track("movie").copy(fileName = "movie.mp4", mediaKind = PlaylistMediaKind.VIDEO),
+            track("archive").copy(fileName = "archive.mkv", mediaKind = PlaylistMediaKind.VIDEO),
+            track("last"))
+        assertEquals(3, nextCastTrackIndex(tracks, 0, RepeatMode.NONE))
+        assertEquals(1, nextCastTrackIndex(tracks, 0, RepeatMode.NONE, allowVideo = true))
+        assertEquals(3, nextCastTrackIndex(tracks, 1, RepeatMode.NONE, allowVideo = true))
+    }
+
     @Test fun castFailuresAreBoundedAndDoNotMarkLocalFilesUnreadable() {
         val tracks = listOf(track("first"), track("second"), track("third"))
         val failures = setOf(castTrackKey(tracks[0]), castTrackKey(tracks[1]))

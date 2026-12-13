@@ -133,20 +133,29 @@ durations, including decoded timing when MediaPlayer supplies zero.
 
 ## Implemented Architecture & Decoders
 
-All local parsing/decoding is selected inside libinfinisound. Its Android MediaExtractor/MediaCodec backend and portable MP3/AAC/FLAC/WAVE plus existing composite codecs share library contracts. InfiniStream compatibility wraps encoded positional sources and actual typed PCM outputs. AudioPlayerService opens a canonical PCM WAVE source through the library for MediaPlayer to pull, including preload; it does not pass original compressed sources directly to MediaPlayer. Output surfaces, routing, Cast and queue lifetimes remain Android host responsibilities. Existing composite render limits remain; only actual decoder implementations may produce PCM.
+InfiniMedia normally plays libinfinisound PCM through a lazy WAVE source.
+Exact-length decoders make an initial PCM block available and fill the rest of
+the cache on demand. Seek-capable decoders fill independent cache blocks. PCM
+WAVE output is limited to the RIFF 4 GiB size.
 
-Cast playlists are exposed as one virtual PCM WAVE stream. Each playlist entry is
-decoded by libinfinisound and normalized to 48 kHz, stereo, signed 16-bit PCM;
-the server joins the frame ranges and decodes source blocks on demand. Receiver
-positions and seeks map back to individual playlist tracks. A Cast-only decode
-failure skips that entry for the current session while leaving its playlist row
-intact. If the receiver rejects the continuous WAVE or the combined data exceeds
-the RIFF 4 GiB limit, playback falls back to the separate-track Cast queue.
-Formats whose Sound renderer requires a complete preparation can still delay
-startup. Real receiver testing is needed to confirm gapless transitions, seeking
-and pause/resume on supported Cast devices.
+For Android-supported audio whose exact PCM length is unavailable, MediaPlayer
+opens the encoded source directly. This includes MP3 without a frame-count
+header. Positional sources support random reads and sequential sources use a
+local HTTP stream from byte zero. The same choice applies to gapless preloads.
+Legacy decoders and inputs that require local files or explicit byte slices can
+still need full preparation.
 
-Seek-capable decoders fill independent PCM disk-cache blocks on demand. Unknown-length and legacy buffered renderers retain full preparation, which can add startup/preload latency. The RIFF output limit is 4 GiB. Audio output still consumes only library-decoded PCM.
+For positional SFTP sources, Media groups small encoded reads into bounded
+memory ranges shared by decoder views. Playback and gapless preload prefer
+Sound's portable MPEG and MP4 AAC decoders for MP3 and M4A/M4B/M4R. MP4 AAC
+reads the container timing before delivering PCM.
+
+Cast starts with the selected item. Receiver-supported audio is served encoded,
+while other formats can need conversion. The optional continuous PCM path
+requires exact lengths and decodes its 48 kHz stereo WAVE blocks on demand.
+When this path or an optional visualized Cast stream would require a complete
+PCM render, Cast switches to per-track playback. A visualized Cast stream
+still needs its first short HLS segment.
 
 Successfully decoded formats integrate with `AudioPlayerService` background playback, lock screen media notifications, audio focus management, the segmented 16-band animated spectrum visualizer (`VisualizerView`), and playlist navigation.
 

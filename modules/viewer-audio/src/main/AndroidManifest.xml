@@ -10,7 +10,7 @@
             android:exported="false"
             android:configChanges="orientation|screenSize|uiMode"
             android:launchMode="singleTop"
-            android:theme="@style/AppTheme" />
+            android:theme="@style/MediaPlayerTheme" />
         <service
             android:name="com.infinifolder.viewer.AudioPlayerService"
             android:exported="false"

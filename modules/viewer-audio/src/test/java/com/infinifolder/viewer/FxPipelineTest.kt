@@ -10,14 +10,46 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FxPipelineTest {
+    @Test fun rainbowLightningKeepsBothBeatStagesAndCyclesHueAtTwoThirdsSpeed() {
+        val pipeline = FxEffectPipeline()
+        val presets = FxEffectPipeline.builtInPresets()
+        val rainbow = presets.single { it.name == "Rainbow Lightning" }
+        pipeline.restore(rainbow.snapshot)
+        assertEquals(
+            listOf("generator:fire", "generator:lightning-beat", "distort:kaleidoscope",
+                "color:hue-shift", "generator:lightning-beat"),
+            pipeline.currentEffects(),
+        )
+        assertEquals(1f, pipeline.audioGain())
+        assertEquals(false, pipeline.autoGain())
+        assertEquals(FxParameterValue.BoolValue(true), pipeline.stageParameters(3)["autoRotate"])
+        assertEquals(FxParameterValue.IntValue(120), pipeline.stageParameters(3)["rotationSpeed"])
+        FxGraphValidator.validate(pipeline.graph(hasImageSource = false), BuiltinFx.byId)
+        assertTrue(pipeline.matchesPreset(rainbow.snapshot))
+    }
+
+    @Test fun randomPresetSkipsTheCurrentAndInvalidChoices() {
+        val pipeline = FxEffectPipeline()
+        val presets = FxEffectPipeline.builtInPresets()
+        val invalid = SavedFxPipelinePreset("Invalid", FxPipelineSnapshot(listOf(FxPipelineStageSnapshot("unknown:effect"))))
+        val random = kotlin.random.Random(1)
+        assertTrue(pipeline.matchesLineArtPreset())
+        assertTrue(pipeline.restoreRandomPreset(presets + invalid, random))
+        assertTrue(pipeline.matchesPreset(presets.last().snapshot))
+        assertTrue(pipeline.restoreRandomPreset(presets + invalid, random))
+        assertTrue(pipeline.matchesLineArtPreset())
+        assertEquals(false, pipeline.restoreRandomPreset(listOf(presets.first(), invalid), random))
+    }
+
     @Test fun editorCanReplaceAddReorderAndRemoveAnyStage() {
         val pipeline = FxEffectPipeline()
         assertEquals(
             listOf(
-                "distort:rotozoom",
-                "display:crt",
-                "distort:water-refraction",
+                "generator:parametric-curve",
+                "generator:oscilloscope",
                 "generator:lightning-spectrum",
+                "distort:rotozoom",
+                "distort:kaleidoscope",
             ),
             pipeline.currentEffects(),
         )
@@ -29,10 +61,11 @@ class FxPipelineTest {
         pipeline.addStage("distort:kaleidoscope")
         assertEquals(
             listOf(
-                "distort:water-refraction",
-                "distort:rotozoom",
-                "display:lcd",
                 "generator:lightning-spectrum",
+                "generator:parametric-curve",
+                "display:lcd",
+                "distort:rotozoom",
+                "distort:kaleidoscope",
                 "distort:kaleidoscope",
             ),
             pipeline.currentEffects(),
@@ -40,9 +73,10 @@ class FxPipelineTest {
         assertEquals("display:lcd", pipeline.removeStage(2))
         assertEquals(
             listOf(
-                "distort:water-refraction",
-                "distort:rotozoom",
                 "generator:lightning-spectrum",
+                "generator:parametric-curve",
+                "distort:rotozoom",
+                "distort:kaleidoscope",
                 "distort:kaleidoscope",
             ),
             pipeline.currentEffects(),
@@ -57,11 +91,7 @@ class FxPipelineTest {
         val graph = pipeline.graph()
 
         assertEquals(
-            FxGraph.SOURCE_NODE_ID,
-            graph.connections.single { it.toNodeId == "stage_0" && it.inputPort == "image" }.fromNodeId,
-        )
-        assertEquals(
-            "stage_0",
+            "stage_0_generator",
             graph.connections.single { it.toNodeId == "stage_1" && it.inputPort == "image" }.fromNodeId,
         )
         assertEquals("distort:kaleidoscope", graph.nodes.single { it.id == "stage_1" }.effectId)
@@ -70,30 +100,31 @@ class FxPipelineTest {
 
     @Test fun lightningIsASelectableChainStageAndBlendsAtItsPosition() {
         val pipeline = FxEffectPipeline()
+        pipeline.moveStage(2, 1)
         val graph = pipeline.graph()
         val lightning = graph.nodes.single { it.effectId == "generator:lightning-spectrum" }
         val blendEdge = graph.connections.single { it.fromNodeId == lightning.id && it.inputPort == "overlay" }
         val blend = graph.nodes.single { it.id == blendEdge.toNodeId }
 
-        assertEquals("stage_3_generator", lightning.id)
-        assertEquals("stage_3_blend", blend.id)
+        assertEquals("stage_1_generator", lightning.id)
+        assertEquals("stage_1_blend", blend.id)
         assertEquals("composite:blend", blend.effectId)
         assertEquals(
-            "stage_2",
+            "stage_0_generator",
             graph.connections.single { it.toNodeId == blend.id && it.inputPort == "base" }.fromNodeId,
         )
-        assertEquals(blend.id, graph.outputNodeId)
+        assertEquals("stage_4", graph.outputNodeId)
 
-        pipeline.moveStage(3, 1)
+        pipeline.moveStage(1, 2)
         val moved = pipeline.graph()
         val movedGenerator = moved.nodes.single { it.effectId == "generator:lightning-spectrum" }
-        assertEquals("stage_1_generator", movedGenerator.id)
+        assertEquals("stage_2_generator", movedGenerator.id)
         assertEquals(
-            "stage_0",
-            moved.connections.single { it.toNodeId == "stage_1_blend" && it.inputPort == "base" }.fromNodeId,
+            "stage_1_blend",
+            moved.connections.single { it.toNodeId == "stage_2_blend" && it.inputPort == "base" }.fromNodeId,
         )
 
-        pipeline.removeStage(1)
+        pipeline.removeStage(2)
         assertTrue(pipeline.graph().nodes.none { it.effectId == "generator:lightning-spectrum" })
         assertValidGraph(pipeline.graph())
     }
@@ -109,27 +140,57 @@ class FxPipelineTest {
         FxGraphValidator.validate(graph, BuiltinFx.byId)
     }
 
-    @Test fun chainRejectsInvalidIdsPositionsAndMoreThanMaximumStages() {
+    @Test fun chainRejectsInvalidIdsPositionsAndStopsAtGraphCapacity() {
         val pipeline = FxEffectPipeline()
         try { pipeline.replaceStage(0, "composite:blend"); throw AssertionError("compositor should not be a chain item") }
         catch (_: IllegalArgumentException) { }
         try { pipeline.removeStage(8); throw AssertionError("out-of-range removal should fail") }
         catch (_: IllegalArgumentException) { }
-        pipeline.replaceStage(0, "generator:lightning-spectrum")
-        while (pipeline.currentEffects().size < FxEffectPipeline.MAX_STAGES) pipeline.addStage("core:passthrough")
+
+        var reachedGraphCapacity = false
+        while (!reachedGraphCapacity) {
+            try {
+                pipeline.addStage("core:passthrough")
+            } catch (_: IllegalArgumentException) {
+                reachedGraphCapacity = true
+            }
+        }
+        assertTrue("the editor must allow substantially more than twelve chain items", pipeline.currentEffects().size > 12)
+        assertTrue(pipeline.currentEffects().size <= FxEffectPipeline.MAX_STAGES)
         assertValidGraph(pipeline.graph())
-        try { pipeline.addStage("core:passthrough"); throw AssertionError("chain cap should be enforced") }
-        catch (_: IllegalStateException) { }
+        val sizeAtCapacity = pipeline.currentEffects().size
+        try { pipeline.addStage("core:passthrough"); throw AssertionError("graph capacity should be enforced") }
+        catch (_: IllegalArgumentException) { }
+        assertEquals(sizeAtCapacity, pipeline.currentEffects().size)
     }
 
-    @Test fun lightningSpectrumKeepsExpectedDefaultsAndZeroFreeIdleBaseline() {
+    @Test fun lightningSpectrumUsesGenericLibraryParametersAndDefaults() {
         val node = FxEffectPipeline().graph().nodes.single { it.effectId == "generator:lightning-spectrum" }
-        assertEquals(1f, (node.parameters.getValue("widthScale") as FxParameterValue.FloatValue).value)
-        assertEquals(1f, (node.parameters.getValue("maxHeight") as FxParameterValue.FloatValue).value)
-        assertEquals(1f, (node.parameters.getValue("gain") as FxParameterValue.FloatValue).value)
-        assertEquals(20f, (node.parameters.getValue("animationSpeed") as FxParameterValue.FloatValue).value)
-        assertEquals(6, (node.parameters.getValue("branchCount") as FxParameterValue.IntValue).value)
-        assertEquals(.14f, (node.parameters.getValue("idleHeight") as FxParameterValue.FloatValue).value)
+        assertEquals(2.6f, (node.parameters.getValue("gain") as FxParameterValue.FloatValue).value)
+        assertEquals(.88f, (node.parameters.getValue("maxHeight") as FxParameterValue.FloatValue).value)
+        assertEquals(.14f, (node.parameters.getValue("barGap") as FxParameterValue.FloatValue).value)
+        assertEquals(.9f, (node.parameters.getValue("glow") as FxParameterValue.FloatValue).value)
+        assertEquals(.04f, (node.parameters.getValue("idleHeight") as FxParameterValue.FloatValue).value)
+    }
+
+    @Test fun boltAndBeatCanBeSavedAsSeparateGeneratorStages() {
+        val bolt = "generator:lightning-bolt"
+        val beat = "generator:lightning-beat"
+        val color = FxParameterValue.VectorValue(listOf(.9f, .15f, .03f))
+        val pipeline = FxEffectPipeline()
+        pipeline.restore(FxPipelineSnapshot(listOf(
+            FxPipelineStageSnapshot(beat, mapOf("afterglowColor" to color)),
+            FxPipelineStageSnapshot(bolt),
+        )))
+
+        val restored = FxEffectPipeline()
+        restored.restore(pipeline.snapshot())
+        assertEquals(listOf(beat, bolt), restored.currentEffects())
+        val graph = restored.graph(hasImageSource = false)
+        FxGraphValidator.validate(graph, BuiltinFx.byId)
+        assertEquals(beat, graph.lightningOnlyFallback()?.nodes?.single()?.effectId)
+        assertEquals(color, graph.nodes.single { it.effectId == beat }.parameters["afterglowColor"])
+        assertTrue(graph.connections.any { it.inputPort == "overlay" })
     }
 
     @Test fun lightningOnlyFallbackIsValidAndUsesTheChainGeneratorsStyle() {
@@ -147,40 +208,43 @@ class FxPipelineTest {
     @Test fun lightningEditorParametersReachItsChainGeneratorNode() {
         val pipeline = FxEffectPipeline()
         pipeline.updateLightningSpectrumStyle(
-            LightningSpectrumStyle(gain = 3.4f, maxHeight = .72f, widthScale = .76f, branchCount = 7, animationSpeed = 30f, glow = 1.2f),
+            LightningSpectrumStyle(gain = 3.4f, maxHeight = .72f, barGap = .2f, glow = 1.2f, idleHeight = .08f),
         )
         val node = pipeline.graph().nodes.single { it.effectId == "generator:lightning-spectrum" }
         assertEquals(3.4f, (node.parameters.getValue("gain") as FxParameterValue.FloatValue).value)
         assertEquals(.72f, (node.parameters.getValue("maxHeight") as FxParameterValue.FloatValue).value)
-        assertEquals(.76f, (node.parameters.getValue("widthScale") as FxParameterValue.FloatValue).value)
-        assertEquals(7, (node.parameters.getValue("branchCount") as FxParameterValue.IntValue).value)
-        assertEquals(30f, (node.parameters.getValue("animationSpeed") as FxParameterValue.FloatValue).value)
+        assertEquals(.2f, (node.parameters.getValue("barGap") as FxParameterValue.FloatValue).value)
+        assertEquals(1.2f, (node.parameters.getValue("glow") as FxParameterValue.FloatValue).value)
+        assertEquals(.08f, (node.parameters.getValue("idleHeight") as FxParameterValue.FloatValue).value)
     }
 
     @Test fun effectParametersAreAppliedPerStageAndFollowItemsWhenMoved() {
         val pipeline = FxEffectPipeline()
-        pipeline.updateStageParameter(0, "zoom", FxParameterValue.FloatValue(1.7f))
-        pipeline.updateStageParameter(1, "mask", FxParameterValue.EnumValue("aperture"))
+        pipeline.updateStageParameter(3, "zoom", FxParameterValue.FloatValue(1.7f))
+        pipeline.replaceStage(4, "display:crt")
+        val apertureValue = BuiltinFx.byId.getValue("display:crt").parameters
+            .single { it.name == "mask" }.enumValues.first { it == "aperture" || it == "aperture_grille" }
+        pipeline.updateStageParameter(4, "mask", FxParameterValue.EnumValue(apertureValue))
 
         var graph = pipeline.graph()
         assertEquals(
             1.7f,
-            (graph.nodes.single { it.id == "stage_0" }.parameters.getValue("zoom") as FxParameterValue.FloatValue).value,
+            (graph.nodes.single { it.id == "stage_3" }.parameters.getValue("zoom") as FxParameterValue.FloatValue).value,
         )
         assertEquals(
-            "aperture",
-            (graph.nodes.single { it.id == "stage_1" }.parameters.getValue("mask") as FxParameterValue.EnumValue).value,
+            apertureValue,
+            (graph.nodes.single { it.id == "stage_4" }.parameters.getValue("mask") as FxParameterValue.EnumValue).value,
         )
 
-        pipeline.moveStage(1, 0)
+        pipeline.moveStage(4, 3)
         graph = pipeline.graph()
         assertEquals(
-            "aperture",
-            (graph.nodes.single { it.id == "stage_0" }.parameters.getValue("mask") as FxParameterValue.EnumValue).value,
+            apertureValue,
+            (graph.nodes.single { it.id == "stage_3" }.parameters.getValue("mask") as FxParameterValue.EnumValue).value,
         )
         assertEquals(
             1.7f,
-            (graph.nodes.single { it.id == "stage_1" }.parameters.getValue("zoom") as FxParameterValue.FloatValue).value,
+            (graph.nodes.single { it.id == "stage_4" }.parameters.getValue("zoom") as FxParameterValue.FloatValue).value,
         )
     }
 
@@ -205,8 +269,12 @@ class FxPipelineTest {
     private fun assertValidGraph(graph: FxGraph) {
         FxGraphValidator.validate(graph, BuiltinFx.byId)
         graph.nodes.filter { BuiltinFx.byId.getValue(it.effectId).category == FxEffectCategory.GENERATOR }.forEach { generator ->
-            val overlay = graph.connections.single { it.fromNodeId == generator.id && it.inputPort == "overlay" }
-            assertEquals("composite:blend", graph.nodes.single { it.id == overlay.toNodeId }.effectId)
+            val overlay = graph.connections.singleOrNull { it.fromNodeId == generator.id && it.inputPort == "overlay" }
+            if (overlay != null) {
+                assertEquals("composite:blend", graph.nodes.single { it.id == overlay.toNodeId }.effectId)
+            } else {
+                assertTrue(generator.id == graph.outputNodeId || graph.connections.any { it.fromNodeId == generator.id })
+            }
         }
     }
 }

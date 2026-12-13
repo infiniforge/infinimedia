@@ -1,11 +1,17 @@
 package com.infinifolder.viewer
 
+import com.infinifolder.audio.AudioPreparationRequiredException
+import com.infinifolder.audio.engine.EncodedAudioPlayback
 import io.github.gretchycat.infinistream.*
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.*
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class AudioPlaybackInputTest {
     @get:Rule val temporary = TemporaryFolder()
@@ -39,6 +45,58 @@ class AudioPlaybackInputTest {
         assertThrows(IOException::class.java) { b.read(ByteArray(1)) }
         assertThrows(IOException::class.java) { session.resource }
     }
+    @Test fun remotePlaybackSharesReadAheadAcrossParserAndDecoderViews() {
+        val blockSize = 64 * 1024
+        val bytes = ByteArray(blockSize * 2 + 7) { (it % 251).toByte() }
+        val ranges = mutableListOf<Pair<Long, Int>>()
+        var closes = 0
+        val input = object : ByteSource, PositionalReadable {
+            override val metadata = StreamMetadata(length = bytes.size.toLong())
+            override fun read(buffer: ByteArray, offset: Int, length: Int) = error("Use range reads")
+            override fun readAt(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+                ranges += position to length
+                val start = position.toInt()
+                bytes.copyInto(buffer, offset, start, start + length)
+                return length
+            }
+            override fun close() { closes++ }
+        }
+        AudioPlaybackInput.select(input, { error("Unexpected staging") }, { resource ->
+            resource.open().use { assertEquals(4, (it as PositionalReadable).readAt(12, ByteArray(4))) }
+            false
+        }, remotePlayback = true).use { playback ->
+            playback.resource.open().use { view ->
+                val positional = view as PositionalReadable
+                val sample = ByteArray(8)
+                assertEquals(8, positional.readAt(100, sample))
+                assertArrayEquals(bytes.copyOfRange(100, 108), sample)
+                assertEquals(8, positional.readAt(blockSize.toLong() - 4, sample))
+                assertArrayEquals(bytes.copyOfRange(blockSize - 4, blockSize + 4), sample)
+                assertEquals(7, positional.readAt(2L * blockSize, sample))
+                assertEquals(-1, positional.readAt(bytes.size.toLong(), sample))
+            }
+            assertEquals(listOf(0L to blockSize, blockSize.toLong() to blockSize, 2L * blockSize to 7), ranges)
+        }
+        assertEquals(1, closes)
+    }
+
+    @Test fun remoteMp4AacDecodesThroughTheLastFrameWithoutSwitchingDecoders() {
+        val fixture = File(System.getProperty("infini.audio.fixtures"), "c_major_piano.m4a")
+        val scratch = temporary.newFile()
+        AudioPlaybackInput.select(FileSourceResource(fixture).open(), { error("Unexpected staging") },
+            { false }, fixture.name, remotePlayback = true).use { playback ->
+            playback.openWaveSource(scratch, reportDiagnostics = false).use { pcm ->
+                assertEquals("Portable.AAC", pcm.preparation.decoder)
+                assertTrue(pcm.progressive)
+                val length = requireNotNull(pcm.metadata.length)
+                val tail = ByteArray(32)
+                assertEquals(tail.size, pcm.readAt(length - tail.size, tail, 0, tail.size))
+                assertEquals(-1, pcm.readAt(length, tail, 0, tail.size))
+                assertTrue(pcm.progressive)
+            }
+        }
+    }
+
     @Test fun sequentialSourceStagesAndKeepsTheFileLeaseUntilClosed() {
         var sourceClosed = 0; var staged = 0; var leaseClosed = 0
         val source = object : ByteSource {
@@ -56,6 +114,57 @@ class AudioPlaybackInputTest {
         }
         assertEquals(1, staged); assertEquals(1, leaseClosed)
     }
+    @Test fun streamingAudioCanReadItsFirstDataWhileTheRestOfTheFileIsUnavailable() {
+        val probe = Input(null)
+        val firstBytes = "first audio bytes".toByteArray()
+        val release = CountDownLatch(1)
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val resource = object : SourceResource {
+            override val metadata = StreamMetadata(name = "track.mp3", length = 1_000_000,
+                capabilities = setOf(Capability.READ, Capability.REOPEN))
+            override fun open(): ByteSource {
+                val description = metadata
+                return object : ByteSource {
+                    override val metadata = description
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        if (reads.incrementAndGet() == 1) {
+                            firstBytes.copyInto(buffer, offset)
+                            return firstBytes.size
+                        }
+                        release.await(4, TimeUnit.SECONDS)
+                        return -1
+                    }
+                    override fun close() { release.countDown() }
+                }
+            }
+        }
+        AudioPlaybackInput.select(probe, { error("Streaming audio must not stage") },
+            { error("Sequential input cannot be probed") }, "track.mp3", streaming = { resource }).use { playback ->
+            assertEquals("sequential-source", playback.access)
+            assertEquals(1, probe.closed)
+            assertThrows(AudioPreparationRequiredException::class.java) {
+                playback.openWaveSource(temporary.newFile(), allowFullPreparation = false)
+            }
+            assertEquals(0, reads.get())
+            EncodedAudioPlayback.openSequentialTransport(playback.resource).use { server ->
+                val connection = URL(server.url).openConnection() as HttpURLConnection
+                connection.connectTimeout = 2000
+                connection.readTimeout = 2000
+                // Simulate a probe that could otherwise make the provider replay the entire prefix.
+                connection.setRequestProperty("Range", "bytes=999000-")
+                try {
+                    assertEquals(200, connection.responseCode)
+                    assertEquals("none", connection.getHeaderField("Accept-Ranges"))
+                    val result = ByteArray(firstBytes.size)
+                    DataInputStream(connection.inputStream).readFully(result)
+                    assertArrayEquals(firstBytes, result)
+                    assertEquals(0L, server.replayedBytes)
+                    assertEquals(firstBytes.size.toLong(), server.bytesRead)
+                } finally { connection.disconnect() }
+            }
+        }
+    }
+
     @Test fun unknownLengthIsExplicitlyStaged() {
         val input = Input(null); var staged = 0
         AudioPlaybackInput.select(input, { staged++; MediaSourceAdapter.StagedSource(temporary.newFile()) }, { error("No known length") }).close()

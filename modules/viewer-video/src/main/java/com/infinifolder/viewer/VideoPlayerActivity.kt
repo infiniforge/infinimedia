@@ -30,6 +30,12 @@ import java.util.concurrent.atomic.AtomicInteger
 
 enum class VideoAspectMode { FIT, FILL, RATIO_16_9, RATIO_4_3 }
 
+/** The app host can hand a standalone video to its Cast-enabled player. */
+interface VideoCastHost {
+    fun castVideo(activity: VideoPlayerActivity, uri: Uri, name: String, mime: String?,
+        reference: String?, positionMs: Long, playing: Boolean)
+}
+
 class VideoPlayerActivity : ViewerActivity() {
 
     private var targetUri: Uri? = null
@@ -38,8 +44,7 @@ class VideoPlayerActivity : ViewerActivity() {
     private val loadGeneration = AtomicInteger()
     private val sourceExecutor = Executors.newSingleThreadExecutor()
     private var sourceJob: Future<*>? = null
-    private var pausedForBackground = false
-    private var activityStopped = false
+    private var resumeAfterCastHandoff = false
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var videoContainer: FrameLayout
@@ -312,6 +317,24 @@ class VideoPlayerActivity : ViewerActivity() {
             marginEnd = dp(8)
         })
 
+        (application as? VideoCastHost)?.let { cast ->
+            topBar.addView(Button(this).apply {
+                text = "Cast"
+                isAllCaps = false
+                setOnClickListener {
+                    val uri = playlist.getOrNull(currentIndex) ?: return@setOnClickListener
+                    val reference = intent.getStringExtra(io.github.gretchycat.infiniselect.FileSelectionContract.EXTRA_RESULT_AUTHORITATIVE_URI)
+                        .takeIf { uri == targetUri }
+                    val playing = videoPlayer.isPlayRequested
+                    cast.castVideo(this@VideoPlayerActivity, uri, displayName, videoInputMetadata.content.mimeType,
+                        reference, videoPlayer.positionMs, playing)
+                    // The Cast player now owns the video while this viewer is underneath it.
+                    resumeAfterCastHandoff = playing
+                    if (playing) videoPlayer.pause()
+                }
+            }, LinearLayout.LayoutParams(-2, dp(34)))
+        }
+
         val openExtBtn = Button(this).apply {
             text = "↗"
             textSize = 16f
@@ -511,9 +534,8 @@ class VideoPlayerActivity : ViewerActivity() {
                         applySpeed()
                         adjustAspectRatio()
                         val file = loaded.file
-                        if (file != null) videoPlayer.openFile(file, loaded.metadata, autoPlay = !activityStopped)
-                        else videoPlayer.openResource(loaded.resource, autoPlay = !activityStopped)
-                        if (activityStopped) pausedForBackground = true
+                        if (file != null) videoPlayer.openFile(file, loaded.metadata)
+                        else videoPlayer.openResource(loaded.resource)
                         videoInputMetadata = videoPlayer.inputMetadata
                         com.infinifolder.storage.DiagnosticLog.record("viewer.video.open",
                             "backend=libvlc bytes=${videoInputMetadata.length} access=${loaded.access} transport=${videoInputMetadata.attributes["video.transport"] ?: "file"}")
@@ -726,22 +748,12 @@ class VideoPlayerActivity : ViewerActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        activityStopped = false
-        if (pausedForBackground && ::videoPlayer.isInitialized) {
-            pausedForBackground = false
+    override fun onResume() {
+        super.onResume()
+        if (resumeAfterCastHandoff) {
+            resumeAfterCastHandoff = false
             videoPlayer.play()
         }
-    }
-
-    override fun onStop() {
-        activityStopped = true
-        if (::videoPlayer.isInitialized) {
-            pausedForBackground = videoPlayer.isPlayRequested
-            videoPlayer.pause()
-        }
-        super.onStop()
     }
 
     override fun onDestroy() {

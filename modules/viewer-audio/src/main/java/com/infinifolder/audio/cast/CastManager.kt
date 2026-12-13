@@ -4,6 +4,9 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import com.google.android.gms.cast.CastDevice
+import com.google.android.gms.cast.HlsSegmentFormat
+import com.google.android.gms.cast.HlsVideoSegmentFormat
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
@@ -15,6 +18,9 @@ import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.infinifolder.viewer.AudioPlayerService
 import com.infinifolder.viewer.AudioTrack
+import com.infinifolder.viewer.FxEffectPipeline
+import com.infinifolder.viewer.FxPipelineSnapshot
+import com.infinifolder.viewer.PlaylistMediaKind
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Future
 
@@ -24,6 +30,21 @@ object CastManager {
         fun onCastStateChanged(isCasting: Boolean, device: String?)
         fun onCastPlaybackStateChanged(isPlaying: Boolean)
     }
+    internal interface LocalVideo {
+        fun pauseForCast(): Pair<Long, Boolean>
+        fun resumeFromCast(positionMs: Long, playing: Boolean)
+    }
+
+    internal var localVideo: LocalVideo? = null
+    @Volatile private var visualization = FxEffectPipeline.lineArtPreset()
+    internal fun updateVisualization(selection: FxPipelineSnapshot) { visualization = selection }
+
+    @Volatile var supportsVideoOutput = false
+        private set
+    internal fun canCastVideo(track: AudioTrack): Boolean =
+        supportsVideoOutput && hasConnectedSession && AudioTranscoder.videoMimeType(track) != null
+    private var pausedLocalVideo: Pair<Long, Boolean>? = null
+
     private val main = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<Listener>()
     private var castContext: CastContext? = null
@@ -31,6 +52,8 @@ object CastManager {
     private var server: CastMediaServer? = null
     @Volatile private var remote: RemoteMediaClient? = null
     @Volatile var isCasting = false
+        private set
+    @Volatile var isCastingVideo = false
         private set
     @Volatile var isRemotePlaying = false
         private set
@@ -47,11 +70,13 @@ object CastManager {
     private var pendingLoad = false
     private var resumeAfterFailure = false
     private var suppressResume = false
-    private var loadSequence = 0L
+    @Volatile private var loadSequence = 0L
     private var lastRemoteState: Pair<Int, Int>? = null
     private var activeUrl: String? = null
     private var failedUrl: String? = null
     @Volatile private var continuousTimeline: List<AudioTranscoder.TimelineEntry>? = null
+    @Volatile internal var analysisSeekRevision = 0L
+        private set
     @Volatile private var receiverPositionMs = 0L
     @Volatile private var receiverPositionUpdatedAtMs = 0L
     /** Absolute position in the composite stream, used by the handset PCM analyzer. */
@@ -119,6 +144,7 @@ object CastManager {
                 queuedInsertPending = false
                 if (service?.onCastAdvanced(queued.track) == true) {
                     activeUrl = queued.url
+                    isCastingVideo = false
                     failedUrl = null
                     lastLoadedKey = key(queued.track)
                     completedKey = null
@@ -147,7 +173,10 @@ object CastManager {
                 service?.currentTrack?.takeIf { key(it) == lastLoadedKey }?.let { track ->
                     failedUrl = currentUrl
                     com.infinifolder.storage.DiagnosticLog.record("cast.track.skipped", "file=${track.fileName} reason=receiver-error")
-                    service?.onCastTrackFailed(track)
+                    if (currentUrl.endsWith("/visual.m3u8")) {
+                        service?.onCastError("Cast visualization interrupted. Playing audio instead.")
+                        load(track, positionMs, true, initial = false, attemptVisualization = false)
+                    } else service?.onCastTrackFailed(track)
                 }
                 return
             }
@@ -177,6 +206,7 @@ object CastManager {
         remote?.registerCallback(remoteCallback)
         remote?.addProgressListener(progress, 1000)
         deviceName = session.castDevice?.friendlyName
+        supportsVideoOutput = session.castDevice?.hasCapability(CastDevice.CAPABILITY_VIDEO_OUT) == true
     }
     private fun connect(session: CastSession, resumed: Boolean) {
         attach(session)
@@ -192,20 +222,33 @@ object CastManager {
             isRemotePlaying = remote?.isPlaying == true
             isCasting = true
             player.pauseLocalForCast()
+            if (player.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO) localVideo?.pauseForCast()
             lastLoadedKey = player.currentTrack?.let(::key)
-            activeUrl = remote?.mediaInfo?.contentId
+            val info = remote?.mediaInfo
+            activeUrl = info?.contentId
+            isCastingVideo = info?.contentType?.startsWith("video/") == true ||
+                activeUrl?.endsWith("/visual.m3u8") == true
             player.startCastMetadataScan()
             updateListeners()
         } else {
             val track = player.currentTrack
-            if (track == null) {
+            if (track == null || track.mediaKind !in setOf(PlaylistMediaKind.AUDIO, PlaylistMediaKind.VIDEO)) {
                 isCasting = false
+                isCastingVideo = false
                 isRemotePlaying = false
                 updateListeners()
                 return
             }
-            val wasPlaying = player.isPlaying
-            val position = player.currentPosition.toLong()
+            if (track.mediaKind == PlaylistMediaKind.VIDEO &&
+                (!supportsVideoOutput || AudioTranscoder.videoMimeType(track) == null)
+            ) {
+                player.onCastError("This video needs a Cast screen and a compatible MP4 or WebM source")
+                castContext?.sessionManager?.endCurrentSession(true)
+                return
+            }
+            pausedLocalVideo = if (track.mediaKind == PlaylistMediaKind.VIDEO) localVideo?.pauseForCast() else null
+            val wasPlaying = pausedLocalVideo?.second ?: (track.mediaKind == PlaylistMediaKind.VIDEO || player.isPlaying)
+            val position = pausedLocalVideo?.first ?: player.currentPosition.toLong()
             resumeAfterFailure = wasPlaying
             // Stop handset playback as soon as the cast session connects. Waiting
             // until the receiver acknowledges its load can briefly play on both.
@@ -220,13 +263,17 @@ object CastManager {
             val wasCasting = isCasting
             val position = positionMs
             val playing = isRemotePlaying
+            val handoff = pausedLocalVideo
+            val resumeInitialAudio = !wasCasting && resumeAfterFailure && pendingLoad
             remote?.unregisterCallback(remoteCallback)
             remote?.removeProgressListener(progress)
             remote = null
             loadSequence++
             isCasting = false
+            isCastingVideo = false
             isRemotePlaying = false
             deviceName = null
+            supportsVideoOutput = false
             lastLoadedKey = null
             activeUrl = null; failedUrl = null
             continuousTimeline = null
@@ -237,7 +284,18 @@ object CastManager {
             queuedNext = null; queuedInsertPending = false; refreshQueueAfterLoad = false
             server?.stop(); server = null
             updateListeners()
-            if (wasCasting && !suppressResume) service?.resumeLocalFromCast(position, playing)
+            if (!suppressResume) {
+                if (wasCasting) {
+                    if (service?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO) localVideo?.resumeFromCast(position, playing)
+                    else service?.resumeLocalFromCast(position, playing)
+                } else if (handoff != null) {
+                    localVideo?.resumeFromCast(handoff.first, handoff.second)
+                } else if (resumeInitialAudio) {
+                    service?.play()
+                }
+            }
+            pausedLocalVideo = null
+            resumeAfterFailure = false
             suppressResume = false
         }
         override fun onSessionStarting(session: CastSession) {}
@@ -263,7 +321,8 @@ object CastManager {
         remote?.removeProgressListener(progress)
         service?.setCastAnalysisSource(null)
         remote = null; server?.stop(); server = null; service = null; castContext = null
-        isCasting = false; isRemotePlaying = false; lastLoadedKey = null; deviceName = null
+        isCasting = false; isCastingVideo = false; isRemotePlaying = false; lastLoadedKey = null; deviceName = null
+        supportsVideoOutput = false; pausedLocalVideo = null
         activeUrl = null; failedUrl = null
         continuousTimeline = null
         prepareTask?.cancel(true); prepareTask = null
@@ -272,14 +331,30 @@ object CastManager {
     private fun key(track: AudioTrack) = "${track.uri}:${track.startByte}:${track.lengthBytes}"
     private fun sameTrack(a: AudioTrack, b: AudioTrack) = key(a) == key(b)
     private fun mediaInfo(track: AudioTrack, url: String): MediaInfo {
-        val meta = MediaMetadata(MediaMetadata.MEDIA_TYPE_MUSIC_TRACK).apply {
+        val type = if (track.mediaKind == PlaylistMediaKind.VIDEO) MediaMetadata.MEDIA_TYPE_MOVIE
+            else MediaMetadata.MEDIA_TYPE_MUSIC_TRACK
+        val meta = MediaMetadata(type).apply {
             putString(MediaMetadata.KEY_TITLE, track.title)
-            track.artist?.let { putString(MediaMetadata.KEY_ARTIST, it) }
-            track.album?.let { putString(MediaMetadata.KEY_ALBUM_TITLE, it) }
+            if (type == MediaMetadata.MEDIA_TYPE_MUSIC_TRACK) {
+                track.artist?.let { putString(MediaMetadata.KEY_ARTIST, it) }
+                track.album?.let { putString(MediaMetadata.KEY_ALBUM_TITLE, it) }
+            }
         }
         return MediaInfo.Builder(url).setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
-            .setContentType(AudioTranscoder.getMimeType(track.uri, track.fileName)).setMetadata(meta)
+            .setContentType(AudioTranscoder.castMimeType(track)).setMetadata(meta)
             .apply { if (track.durationMs > 0) setStreamDuration(track.durationMs) }.build()
+    }
+
+    private fun visualizationMediaInfo(track: AudioTrack, url: String, durationMs: Long): MediaInfo {
+        val meta = MediaMetadata(MediaMetadata.MEDIA_TYPE_GENERIC).apply {
+            putString(MediaMetadata.KEY_TITLE, track.title)
+            track.artist?.let { putString(MediaMetadata.KEY_SUBTITLE, it) }
+        }
+        return MediaInfo.Builder(url).setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+            .setContentType("application/vnd.apple.mpegurl").setStreamDuration(durationMs)
+            .setHlsVideoSegmentFormat(HlsVideoSegmentFormat.MPEG2_TS)
+            .setHlsSegmentFormat(HlsSegmentFormat.TS_AAC)
+            .setMetadata(meta).build()
     }
 
     private fun continuousMediaInfo(track: AudioTrack, url: String, duration: Long): MediaInfo {
@@ -319,6 +394,8 @@ object CastManager {
         MediaQueueItem.Builder(mediaInfo(track, url)).setAutoplay(autoplay).setPreloadTime(30.0).build()
 
     private fun nextQueueItem(): QueuedTrack? {
+        // Screen playback prepares each visualization with the preset chosen at that song's start.
+        if (supportsVideoOutput) return null
         val track = service?.nextCastTrack() ?: return null
         val url = server?.getStreamUrl(track) ?: return null
         server?.prepareNext(url, track)
@@ -363,7 +440,7 @@ object CastManager {
     fun onQueueChanged() { main.post { refreshQueue() } }
 
     private fun refreshQueue() {
-        if (!isCasting) return
+        if (!isCasting || supportsVideoOutput) return
         if (pendingLoad || queuedInsertPending) { refreshQueueAfterLoad = true; return }
         if (continuousTimeline != null) {
             val track = service?.currentTrack ?: return
@@ -378,14 +455,23 @@ object CastManager {
         load(track, positionMs, isRemotePlaying, initial = false)
     }
 
-    private fun load(track: AudioTrack, position: Long, autoplay: Boolean, initial: Boolean) {
+    private fun load(track: AudioTrack, position: Long, autoplay: Boolean, initial: Boolean,
+        attemptVisualization: Boolean = true) {
         val player = service ?: return
         val client = remote ?: return
+        if (track.mediaKind == PlaylistMediaKind.VIDEO &&
+            (!supportsVideoOutput || AudioTranscoder.videoMimeType(track) == null)
+        ) {
+            player.onCastError("This video needs a Cast screen and a compatible MP4 or WebM source")
+            if (initial) {
+                resumeLocalAfterCastFailure(player)
+            } else player.onCastTrackFailed(track)
+            return
+        }
         val mediaServer = server ?: CastMediaServer(player.applicationContext).also { server = it }
         if (!mediaServer.start()) {
-            player.onCastError("Could not start audio stream")
+            player.onCastError("Could not start Cast stream")
             if (initial) {
-                castContext?.sessionManager?.endCurrentSession(true)
                 resumeLocalAfterCastFailure(player)
             }
             return
@@ -395,6 +481,37 @@ object CastManager {
         pendingLoad = true
         queuedInsertPending = false
         queuedNext = null
+        if (supportsVideoOutput) {
+            if (!attemptVisualization || track.mediaKind != PlaylistMediaKind.AUDIO) {
+                loadPerTrack(track, position, autoplay, initial, sequence, player, client, mediaServer)
+                return
+            }
+            val task = mediaServer.prepareVisualization(track, position, { visualization },
+                { sequence != loadSequence || remote !== client }) { result ->
+                main.post {
+                    val stream = result.getOrNull()
+                    if (sequence != loadSequence || remote !== client) {
+                        stream?.close()
+                        return@post
+                    }
+                    prepareTask = null
+                    val url = stream?.let(mediaServer::registerVisualization)
+                    if (url == null) {
+                        stream?.close()
+                        com.infinifolder.storage.DiagnosticLog.record("cast.visualization.prepare.failed",
+                            error = result.exceptionOrNull())
+                        player.onCastError("Cast visualization unavailable. Playing audio instead.")
+                        loadPerTrack(track, position, autoplay, initial, sequence, player, client, mediaServer)
+                    } else {
+                        loadPerTrack(track, position, autoplay, initial, sequence, player, client, mediaServer,
+                            url to checkNotNull(stream).durationMs)
+                    }
+                }
+            }
+            if (task != null) prepareTask = task else
+                loadPerTrack(track, position, autoplay, initial, sequence, player, client, mediaServer)
+            return
+        }
         val selections = player.continuousCastSelections()
         val candidates = selections.map { it.track }.ifEmpty { listOf(track) }
         val timelineIndexes = selections.map { it.playlistIndex }.ifEmpty { listOf(player.currentIndex) }
@@ -461,7 +578,7 @@ object CastManager {
                         activeUrl = url; failedUrl = null
                         updateReceiverPosition(startAt)
                         player.setCastAnalysisSource(mediaServer.analysisResource(url))
-                        isCasting = true; isRemotePlaying = autoplay
+                        isCasting = true; isCastingVideo = false; isRemotePlaying = autoplay
                         updateContinuousPosition(startAt)
                         if (initial) player.pauseLocalForCast()
                         player.startCastMetadataScan()
@@ -489,30 +606,30 @@ object CastManager {
     }
 
     private fun loadPerTrack(track: AudioTrack, position: Long, autoplay: Boolean, initial: Boolean,
-        sequence: Long, player: AudioPlayerService, client: RemoteMediaClient, mediaServer: CastMediaServer) {
+        sequence: Long, player: AudioPlayerService, client: RemoteMediaClient, mediaServer: CastMediaServer,
+        visualStream: Pair<String, Long>? = null) {
         if (sequence != loadSequence || remote !== client) return
         continuousTimeline = null
-        val url = mediaServer.getStreamUrl(track) ?: run {
+        val url = visualStream?.first ?: mediaServer.getStreamUrl(track) ?: run {
             pendingLoad = false
-            player.onCastError("Connect to Wi-Fi to cast audio")
+            player.onCastError("Connect to Wi-Fi to cast media")
             if (initial) {
-                castContext?.sessionManager?.endCurrentSession(true)
                 resumeLocalAfterCastFailure(player)
             }
             return
         }
-        val info = mediaInfo(track, url)
+        val info = visualStream?.let { visualizationMediaInfo(track, url, it.second) } ?: mediaInfo(track, url)
         val request = MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(autoplay)
             .setCurrentTime(position.coerceAtLeast(0)).build()
         com.infinifolder.storage.DiagnosticLog.record(
             "cast.load.requested",
-            "file=${track.fileName} mime=${AudioTranscoder.getMimeType(track.uri, track.fileName)} autoplay=$autoplay positionMs=${position.coerceAtLeast(0)} durationMs=${track.durationMs}"
+            "file=${track.fileName} mime=${info.contentType} autoplay=$autoplay positionMs=${position.coerceAtLeast(0)} durationMs=${track.durationMs}"
         )
         val requestedKey = key(track)
         queuedInsertPending = false
         val next = nextQueueItem()
         queuedNext = next
-        val items = mutableListOf(queueItem(track, url, autoplay))
+        val items = mutableListOf(MediaQueueItem.Builder(info).setAutoplay(autoplay).setPreloadTime(30.0).build())
         if (next != null) items.add(queueItem(next.track, next.url, true))
         fun complete(result: RemoteMediaClient.MediaChannelResult) {
             if (sequence != loadSequence || remote !== client) return
@@ -523,11 +640,15 @@ object CastManager {
                     "file=${track.fileName} status=${result.status.statusCode} message=${result.status.statusMessage} autoplay=$autoplay"
                 )
                 val oldUrl = activeUrl
-                player.setCastAnalysisSource(mediaServer.analysisResource(url))
+                player.setCastAnalysisSource(if (track.mediaKind == PlaylistMediaKind.AUDIO) mediaServer.analysisResource(url) else null)
                 lastLoadedKey = requestedKey; completedKey = null
                 activeUrl = url; failedUrl = null
                 mediaServer.retire(oldUrl)
-                isCasting = true; isRemotePlaying = autoplay; positionMs = position
+                isCasting = true
+                isCastingVideo = visualStream != null || track.mediaKind == PlaylistMediaKind.VIDEO
+                isRemotePlaying = autoplay; positionMs = position
+                pausedLocalVideo = null
+                resumeAfterFailure = false
                 updateReceiverPosition(position)
                 if (initial) player.pauseLocalForCast()
                 player.startCastMetadataScan()
@@ -539,12 +660,37 @@ object CastManager {
                     "cast.load.rejected",
                     "file=${track.fileName} status=${result.status.statusCode} message=${result.status.statusMessage}"
                 )
+                mediaServer.retire(url)
+                if (visualStream != null) {
+                    player.onCastError("Cast screen rejected the visualization. Playing audio instead.")
+                    pendingLoad = true
+                    loadPerTrack(track, position, autoplay, initial, sequence, player, client, mediaServer)
+                    return
+                }
                 if (initial) {
                     player.onCastError("Cast device could not load this track")
-                    castContext?.sessionManager?.endCurrentSession(true)
                     resumeLocalAfterCastFailure(player)
                 } else player.onCastTrackFailed(track)
             }
+        }
+        if (supportsVideoOutput) {
+            try {
+                client.load(request).setResultCallback { complete(it) }
+            } catch (error: Exception) {
+                mediaServer.retire(url)
+                pendingLoad = false
+                if (visualStream != null) {
+                    player.onCastError("Cast visualization unavailable. Playing audio instead.")
+                    pendingLoad = true
+                    loadPerTrack(track, position, autoplay, initial, sequence, player, client, mediaServer)
+                } else {
+                    player.onCastError(error.message ?: "Cast load failed")
+                    if (initial) {
+                        resumeLocalAfterCastFailure(player)
+                    } else player.onCastTrackFailed(track)
+                }
+            }
+            return
         }
         try {
             client.queueLoad(items.toTypedArray(), 0, MediaStatus.REPEAT_MODE_REPEAT_OFF,
@@ -566,21 +712,32 @@ object CastManager {
     }
 
     private fun resumeLocalAfterCastFailure(player: AudioPlayerService) {
+        val video = pausedLocalVideo
+        pausedLocalVideo = null
         val shouldResume = resumeAfterFailure
         resumeAfterFailure = false
-        if (shouldResume && !player.isPlaying) player.play()
+        castContext?.sessionManager?.endCurrentSession(true)
+        if (video != null) localVideo?.resumeFromCast(video.first, video.second)
+        else if (shouldResume && !player.isPlaying) player.play()
     }
 
-    fun onTrackChanged(track: AudioTrack?) {
+    fun onTrackChanged(track: AudioTrack?, positionMs: Long = 0L, autoplay: Boolean = true) {
         if (track == null) return
         main.post {
-            if (remote != null) load(track, 0, true, initial = !isCasting)
+            if (remote != null) load(track, positionMs, autoplay, initial = !isCasting)
         }
     }
     fun play() { main.post { remote?.play() } }
     fun pause() { main.post { remote?.pause() } }
     fun togglePlayPause() { main.post { remote?.togglePlayback() } }
-    fun seek(position: Long) { main.post { remote?.seek(seekPosition(position)) } }
+    fun seek(position: Long) {
+        main.post {
+            remote?.let { client ->
+                analysisSeekRevision++
+                client.seek(seekPosition(position))
+            }
+        }
+    }
     /** Change the active receiver's volume for physical volume-key presses. */
     fun adjustVolume(direction: Int) {
         if (direction == 0) return

@@ -5,6 +5,7 @@ import com.infinifolder.viewer.AudioTrack
 import io.github.gretchycat.infinistream.PositionalReadable
 import io.github.gretchycat.infinistream.SourceResource
 import io.github.gretchycat.infinistream.ByteSource
+import io.github.gretchycat.infinistream.Capability
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -38,6 +39,7 @@ class CastMediaServer(private val context: Context) {
     private val tracks = ConcurrentHashMap<String, AudioTrack>()
     private val sources = LinkedHashMap<String, SourceOwner>(4,0.75f,true)
     private val clients = ConcurrentHashMap.newKeySet<Socket>()
+    private val visualizations = ConcurrentHashMap<String, CastVisualizationStream>()
 
     @Synchronized fun start(): Boolean {
         if (running.get()) return true
@@ -78,7 +80,44 @@ class CastMediaServer(private val context: Context) {
         executor = null
         val retired = synchronized(trackLock) { sources.values.toList().also { sources.clear(); tracks.clear() } }
         retired.forEach { it.retire() }
+        visualizations.values.forEach { it.close() }
+        visualizations.clear()
     }
+
+    internal fun prepareVisualization(track: AudioTrack, positionMs: Long,
+        settings: () -> com.infinifolder.viewer.FxPipelineSnapshot, cancelled: () -> Boolean,
+        complete: (Result<CastVisualizationStream>) -> Unit): Future<*>? {
+        val workers = executor ?: return null
+        val task = FutureTask {
+            var stream: CastVisualizationStream? = null
+            try {
+                stream = CastVisualizationStream.prepare(context, track, settings) {
+                    !running.get() || cancelled() || Thread.currentThread().isInterrupted
+                }
+                stream.warm(positionMs)
+                if (!running.get() || cancelled()) throw InterruptedIOException("Cast visualization superseded")
+                complete(Result.success(stream))
+                stream = null
+            } catch (error: Exception) {
+                complete(Result.failure(error))
+            } finally { stream?.close() }
+        }
+        return try { workers.execute(task); task }
+        catch (_: java.util.concurrent.RejectedExecutionException) { null }
+    }
+
+    @Synchronized
+    internal fun registerVisualization(stream: CastVisualizationStream): String? {
+        val ip = localAddress() ?: return null
+        val port = socket?.localPort?.takeIf { running.get() } ?: return null
+        val token = UUID.randomUUID().toString()
+        visualizations[token] = stream
+        return "http://${ip.hostAddress}:$port/$token/visual.m3u8"
+    }
+
+    private fun visualizationToken(url: String): String? =
+        url.removeSuffix("/visual.m3u8").takeIf { it != url }?.substringAfterLast('/')
+
     fun getStreamUrl(track: AudioTrack): String? {
         val ip = localAddress() ?: return null
         val token = UUID.randomUUID().toString()
@@ -128,6 +167,7 @@ class CastMediaServer(private val context: Context) {
 
     fun retire(url: String?) {
         if (url.isNullOrBlank()) return
+        visualizationToken(url)?.let { token -> visualizations.remove(token)?.close(); return }
         val token = url.substringAfterLast('/')
         val owner = synchronized(trackLock) { sources.remove(token).also { tracks.remove(token) } }
         owner?.retire()
@@ -136,6 +176,7 @@ class CastMediaServer(private val context: Context) {
     /** Return a leased view of the continuous PCM stream for on-device visualization. */
     fun analysisResource(url: String?): SourceResource? {
         if (url.isNullOrBlank()) return null
+        visualizationToken(url)?.let { return visualizations[it]?.analysisResource }
         val token = url.substringAfterLast('/')
         val owner = synchronized(trackLock) { sources[token] } ?: return null
         return owner.analysisResource()
@@ -158,11 +199,15 @@ class CastMediaServer(private val context: Context) {
                         source.reserve() to if (sources.size > 4) sources.remove(sources.keys.first()) else null
                     }
                     retired?.retire()
-                    acquire().use { lease -> lease.resource.open().use { source ->
-                        val positional = source as? PositionalReadable ?: throw IOException("Cast source is not positional")
-                        if ((source.metadata.length ?: 0L) > 0L && positional.readAt(0, ByteArray(1), 0, 1) != 1)
-                            throw IOException("Cast source ended during preparation")
-                    } }
+                    acquire().use { lease ->
+                        // Keep pipes unopened until the receiver requests the body.
+                        if (Capability.POSITIONAL_READ in lease.resource.metadata.capabilities &&
+                            (lease.resource.metadata.length ?: 0L) > 0L) lease.resource.open().use { source ->
+                            val positional = source as? PositionalReadable ?: throw IOException("Cast source lost positional access")
+                            if (positional.readAt(0, ByteArray(1), 0, 1) != 1)
+                                throw IOException("Cast source ended during preparation")
+                        }
+                    }
                     com.infinifolder.storage.DiagnosticLog.record("cast.queue.prepared", "file=${track.fileName}")
                 } catch (error: Exception) {
                     selected?.let { source ->
@@ -215,8 +260,14 @@ class CastMediaServer(private val context: Context) {
                     if (line.startsWith("Range:", true)) range = line.substringAfter(':').trim()
                 }
                 requestRange = range
-                if (method != "GET" && method != "HEAD") { error(output, 405, "Method Not Allowed"); return }
                 val token = parts[1].substringBefore('?').removePrefix("/")
+                if ('/' in token) {
+                    val stream = visualizations[token.substringBefore('/')]
+                    if (stream == null) { error(output, 404, "Not Found"); return }
+                    serveVisualization(output, stream, token.substringAfter('/'), method, range)
+                    return
+                }
+                if (method != "GET" && method != "HEAD") { error(output, 405, "Method Not Allowed"); return }
                 val track = tracks[token]
                 if (track == null) { error(output,404,"Not Found"); return }
                 requestName = track.fileName
@@ -241,41 +292,61 @@ class CastMediaServer(private val context: Context) {
                     retryable to if (sources.size > 4) sources.remove(sources.keys.first()) else null
                 }
                 retired?.retire()
-                acquire().use { lease -> lease.resource.open().use { source ->
-                    val positional = source as? PositionalReadable ?: throw IOException("Cast source is not positional")
-                    val size = source.metadata.length ?: throw IOException("Cast length is unknown")
-                    val mime = source.metadata.content.mimeType ?: throw IOException("Cast content type is unknown")
-                    com.infinifolder.storage.DiagnosticLog.record(
-                        "cast.http.source",
-                        "file=${track.fileName} mime=$mime bytes=$size"
-                    )
+                acquire().use { lease ->
+                    val metadata = lease.resource.metadata
+                    val size = metadata.length
+                    val mime = metadata.content.mimeType ?: throw IOException("Cast content type is unknown")
+                    val seekable = size != null && Capability.POSITIONAL_READ in metadata.capabilities
+                    com.infinifolder.storage.DiagnosticLog.record("cast.http.source",
+                        "file=${track.fileName} mime=$mime bytes=$size seekable=$seekable")
                     responseStarted = true
-                    val bounds = writeHeaders(output,mime,size,range) ?: return
+                    val bounds = if (seekable) {
+                        writeHeaders(output, mime, checkNotNull(size), range) ?: return
+                    } else {
+                        // Ignoring a Range on a pipe is valid HTTP. Replaying to a
+                        // distant offset would delay startup by the whole prefix.
+                        val length = size?.let { "Content-Length: $it\r\n" }.orEmpty()
+                        output.write(("HTTP/1.1 200 OK\r\nContent-Type: $mime\r\n" +
+                            "Access-Control-Allow-Origin: *\r\nAccept-Ranges: none\r\n" +
+                            "${length}Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                        null
+                    }
                     output.flush()
-                    if (method == "GET") {
-                        val buffer = ByteArray(65536)
-                        var position = bounds.first
-                        var remaining = if (size == 0L) 0L else bounds.last-bounds.first+1
-                        val requestedBytes = remaining
-                        while (remaining > 0) {
-                            if (!running.get() || Thread.currentThread().isInterrupted) throw InterruptedIOException("Cast stopped")
-                            val wanted = minOf(buffer.size.toLong(),remaining).toInt()
-                            val count = positional.readAt(position,buffer,0,wanted)
-                            if (count <= 0 || count > wanted) throw IOException("Cast source ended before its declared length")
-                            output.write(buffer,0,count); position+=count; remaining-=count
+                    var sent = 0L
+                    if (method == "GET") lease.resource.open().use { source ->
+                        val positional = if (seekable) source as? PositionalReadable
+                            ?: throw IOException("Cast source lost positional access") else null
+                        val start = bounds?.first ?: 0L
+                        val count = if (size == 0L) 0L else bounds?.let { it.last - it.first + 1 } ?: size
+                        if (mime.startsWith("video/")) {
+                            val transfer = CastVideoTransfer.copy(start, count, output, running::get, progress = {
+                                com.infinifolder.storage.DiagnosticLog.record("cast.video.transfer",
+                                    "file=${track.fileName} start=$start bytes=${it.bytes} firstDataMs=${it.firstDataMs} " +
+                                        "maxReadMs=${it.maxReadMs} maxWriteMs=${it.maxWriteMs}")
+                            }) { position, buffer, wanted ->
+                                positional?.readAt(position, buffer, 0, wanted) ?: source.read(buffer, 0, wanted)
+                            }
+                            sent = transfer.bytes
+                        } else {
+                            val buffer = ByteArray(65536)
+                            while (count == null || sent < count) {
+                                if (!running.get() || Thread.currentThread().isInterrupted)
+                                    throw InterruptedIOException("Cast stopped")
+                                val wanted = count?.let { minOf(buffer.size.toLong(), it - sent).toInt() } ?: buffer.size
+                                val read = positional?.readAt(start + sent, buffer, 0, wanted)
+                                    ?: source.read(buffer, 0, wanted)
+                                if (read < 0 && count == null) break
+                                if (read <= 0 || read > wanted) throw IOException("Cast source ended before its declared length")
+                                output.write(buffer, 0, read)
+                                sent += read
+                                if (sent == read.toLong()) output.flush()
+                            }
                         }
                         output.flush()
-                        com.infinifolder.storage.DiagnosticLog.record(
-                            "cast.http.complete",
-                            "file=${track.fileName} method=$method range=${range ?: "full"} bytes=$requestedBytes"
-                        )
-                    } else {
-                        com.infinifolder.storage.DiagnosticLog.record(
-                            "cast.http.complete",
-                            "file=${track.fileName} method=$method range=${range ?: "full"} bytes=0"
-                        )
                     }
-                } }
+                    com.infinifolder.storage.DiagnosticLog.record("cast.http.complete",
+                        "file=${track.fileName} method=$method range=${range ?: "full"} bytes=$sent")
+                }
             } catch (e: Exception) {
                 if (!responseStarted) runCatching { error(output,500,"Stream Failed") }
                 android.util.Log.w("CastMediaServer", "Stream request failed", e)
@@ -287,6 +358,30 @@ class CastMediaServer(private val context: Context) {
             }
         } } finally { clients.remove(client) }
     }
+    private fun serveVisualization(output: OutputStream, stream: CastVisualizationStream,
+        file: String, method: String, range: String?) {
+        if (method == "OPTIONS") {
+            output.write(("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\n" +
+                "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+            output.flush()
+            return
+        }
+        if (method != "GET" && method != "HEAD") { error(output, 405, "Method Not Allowed"); return }
+        val mime: String
+        val bytes = if (file == "visual.m3u8") {
+            mime = "application/vnd.apple.mpegurl"
+            stream.playlist()
+        } else {
+            mime = "video/mp2t"
+            val index = file.removeSuffix(".ts").takeIf { file.endsWith(".ts") }?.toIntOrNull()
+            index?.let(stream::segment) ?: run { error(output, 404, "Not Found"); return }
+        }
+        val bounds = writeHeaders(output, mime, bytes.size.toLong(), range) ?: return
+        if (method == "GET") output.write(bytes, bounds.first.toInt(), (bounds.last - bounds.first + 1).toInt())
+        output.flush()
+    }
+
     private fun writeHeaders(output: OutputStream, mime: String, size: Long, header: String?): LongRange? {
         val bounds = parseRange(header, size)
         if (bounds == null) {
@@ -296,7 +391,7 @@ class CastMediaServer(private val context: Context) {
         val partial = header != null
         val length = if (size == 0L) 0 else bounds.last - bounds.first + 1
         val contentRange = if (partial) "Content-Range: bytes ${bounds.first}-${bounds.last}/$size\r\n" else ""
-        output.write(("HTTP/1.1 ${if (partial) "206 Partial Content" else "200 OK"}\r\nContent-Type: $mime\r\nAccept-Ranges: bytes\r\nContent-Length: $length\r\n${contentRange}Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+        output.write(("HTTP/1.1 ${if (partial) "206 Partial Content" else "200 OK"}\r\nContent-Type: $mime\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range\r\nAccept-Ranges: bytes\r\nContent-Length: $length\r\n${contentRange}Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
         return bounds
     }
     private fun error(output: OutputStream, code: Int, message: String) {
@@ -348,6 +443,8 @@ private class TrackSource(context: Context, track: AudioTrack, private val serve
             val lease = reserve().invoke()
             var source: ByteSource? = null
             try {
+                if (Capability.POSITIONAL_READ !in lease.resource.metadata.capabilities)
+                    throw IOException("Cast analysis source is not positional")
                 val opened = lease.resource.open()
                 source = opened
                 val positional = opened as? PositionalReadable
@@ -430,6 +527,8 @@ private class ContinuousSourceOwner(private val prepared: AudioTranscoder.Prepar
             val lease = reserve().invoke()
             var source: ByteSource? = null
             try {
+                if (Capability.POSITIONAL_READ !in lease.resource.metadata.capabilities)
+                    throw IOException("Cast analysis source is not positional")
                 val opened = lease.resource.open()
                 source = opened
                 val positional = opened as? PositionalReadable

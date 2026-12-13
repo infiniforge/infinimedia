@@ -21,7 +21,11 @@ Local files are borrowed directly. Remote/archive videos now use common sources
 through a library-owned loopback range transport: positional sources serve ranges
 without downloading preceding bytes; known-length sequential streams reopen and
 replay a prefix when seeking. Unknown lengths use sequential chunked HTTP.
-The video path performs no full-file staging. Vault's non-extracting view API
+The video path performs no full-file staging. A container with its required index
+at the end of a sequential stream can still require reading up to that index.
+The standalone and playlist players record the byte count at ready time. Cast
+serves supported MP4 and WebM directly from positional or sequential sources.
+Vault's non-extracting view API
 avoids its legacy whole-entry extraction fallback, preserving actual native
 slices for stored ZIP/filesystems and sequential streams for compressed ZIP.
 Inherited format/enclosing-container caches can still be required; compressed
@@ -37,8 +41,12 @@ player and brings the existing instance forward. Input/open/ready/close records
 include access mode and logical bytes served for diagnosis.
 
 Fit, aspect-preserving fill, 16:9/4:3, 0.5×–2× speed, seeking, playlist controls,
-repeat, operation progress and external opening remain. Embedded subtitle
-surfaces are enabled; automatic external/sibling subtitle discovery is disabled.
+repeat, operation progress and external opening remain. The standalone viewer
+and playlist videos continue playing when Media loses window focus or goes into
+the background. Closing the viewer releases its player and source.
+
+Embedded subtitle surfaces are enabled. Automatic external and sibling subtitle
+discovery is disabled.
 External subtitle selection, audio/subtitle track menus, direct arbitrary Stream
 callbacks, desktop/iOS packaging and encoding remain future work. A backend swap
 does not establish app support for every format compiled into libVLC: routing,

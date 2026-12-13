@@ -20,19 +20,35 @@ or Infiniscribe as Gradle projects and does not import their application source.
 - `modules/viewer-video` owns video playback controls, lifecycle, and media
   source leases while using the public `libinfinivideo` API for playback.
 - `modules/viewer-audio` keeps the PCM-driven spectrum, oscilloscope, and VU
-  prototypes and hosts a `libinfinifx` graph over audio artwork/static images.
-  Its TextureView-backed `FxArtworkView` owns an EGL/GLES render thread and bitmap
-  texture lifecycle, preserving normal Android child-view composition.
-  FxEffectPipeline owns an ordered, user-editable image-effect chain (default:
-  rotozoom, CRT, water refraction, lightning spectrum). Generator effects are
-  explicitly alpha-composited over the image accumulated at their chain
-  position. Lightning is the default final generator stage. Each stage row has an effect dropdown and ✏️ edit, ⬆️ up, ⬇️ down, and 🗑️ delete buttons, with an Add effect dropdown below the chain (up to 12 items). Edit renders controls from that effect's parameter descriptors. Choices persist across track changes.
-  The full-output lightning-spectrum generator renders
-  20×-speed seeded-random antialiased bolts, six tendrils and shorter twigs
-  per trace by default, and no filled bar bodies. The bolts cycle through up to eight popular colors from artwork sampled on a deterministic 32×32 grid and quantized to six-bit RGB (two bits per channel), with duplicate bins merged and ranked by frequency. Zero-valued bands have zero height. A player-owned
-  metadata label sits above the full-pane effect stack. libinfinisound supplies
-  estimated tempo and low-band transient events through the existing PCM
-  analyzer. The app owns a small live parameter editor and metadata fade schedule.
+  prototypes for its classic skins and hosts a `libinfinifx` graph for the audio
+  visualizer. Its TextureView-backed `FxArtworkView` owns an EGL/GLES render
+  thread and only supplies the current artwork texture to an explicit image
+  generator stage. The first visualization preset and fresh default are the
+  screenshot's chain: parametric curve, oscilloscope, lightning spectrum,
+  rotozoom, then kaleidoscope. Each filter reads the preceding chain
+  output; generator outputs composite at their place in the chain. Filters
+  placed before the first generator are currently omitted from the app graph.
+  Media does not capture the current screen or wallpaper as a source texture;
+  the library's generic source fallback works only when a host supplies one.
+  The image generator's Properties slider sets its output width from 0.1 to 1.0;
+  height follows image aspect ratio, with vertical center-cropping if it exceeds
+  the output bounds. Each stage has a dropdown, ⚙️ Properties,
+  reorder, insert-at-position, and delete controls; every slot can select any
+  available generator or filter, and item types can repeat. There is no app-level
+  arbitrary 12-item cap; the chain list allows up to 64 items, subject to the
+  expanded graph's 64-node and 128-connection bounds. Repeated image generators share their source
+  widthScale.
+  The player window is opaque, with a black backdrop in fullscreen. A player-owned
+  metadata label remains above the graph. The editor supports named saved presets and a chain-wide audio gain (manual 1.0× by
+  default, with optional automatic normalization); presets retain both settings.
+  The lightning spectrum maps 16 normalized bands to staggered strike heights.
+  It uses up to eight artwork colors from a deterministic 32×32 sample and
+  fades silent bands out when `idleHeight` is zero. Beat lightning consumes
+  timestamped spectral onsets, with a separate sensitivity, cooldown, and
+  strength response per stage. Tempo still drives continuous effects such as
+  rotozoom. The standalone bolt exposes normalized endpoints and an RGB afterglow. Media forwards immutable metadata and owns
+  the live parameter editor and metadata fade schedule.
+  The host adapter also forwards up to 128 signed waveform samples from that PCM snapshot for the generic `generator:oscilloscope`; other reusable generators include an energy-shaped parametric curve and procedural plasma. The library receives immutable frame metadata and performs no audio capture or analysis.
 - `libinfinifx` owns the public graph/effect API, GLES executor, shaders, and
   per-node state. Its Infinimedia adapter is app-owned and does not import this app.
 - `libinfinisound`, `libinfinivideo`, `libinfiniselect`, and `libinfiniui` own
@@ -45,10 +61,49 @@ checkout; see [standalone build instructions](../README.md#fresh-checkout-build)
 libinfinifx dependency is source-pinned in `dependencies.lock.json` and included
 as a Gradle composite; no sibling checkout or app project dependency is used.
 
+## Musical onset timing
+
+The handset analyzer reads the decoded WAVE cache sequentially with bounded
+lookahead, through the existing Sound PCM reader. Sound reports attack
+timestamps at the center of overlapping Hann windows, independently of the
+display spectrum and render rate. InfiniMedia releases due events to FX when
+Android’s presentation timestamp reaches them, projected to the frame’s
+estimated display time. It uses the current player-position estimate when
+Android has no timestamp. Seek and source changes clear pending events and the
+lightning layers’ trigger histories. For Cast video, encoder output consumes
+onsets by the same media timeline as the multiplexed audio and video. An
+audio-only Cast route uses the receiver’s reported position. If a direct
+compressed Cast stream has no exact PCM seek support, the handset still
+displays its spectrum and meters through the existing analyzer.
+
+## Cast visual output
+
+The Cast sender chooses between the audio route and screen playback using
+the receiver's advertised video-output capability. Standalone video's Cast
+action hands the granted URI, starting position, and playback state to the
+playlist player. Compatible queued videos are served through the existing
+range-capable storage adapter, with their original video and audio tracks.
+The Cast server reads up to 512 KiB ahead per video request while the receiver
+drains the connection. It sends the first block as soon as it is available and
+logs source-read and receiver-write timing independently.
+
+For songs on a screen, libinfinisound supplies normalized PCM. A
+session-owned EGL encoder renders the selected libinfinifx graph with audio
+metadata computed from that PCM. The localhost/LAN Cast server exposes a
+token-scoped HLS playlist and lazily encoded MPEG-TS segments. Each segment
+starts with an independently decodable AVC frame and contains timestamped
+AAC-LC audio. The AAC encoder receives neighboring PCM on both sides of each
+segment. Only access units on that segment's presentation timeline are sent,
+so the start of each segment does not include a fresh encoder warm-up.
+A bounded cache holds recent segments, and route/track changes
+retire the stream and its PCM and encoder resources.
+
 ## Storage boundary
 
-The app opens local and user-granted SAF resources through Android content URIs.
+All file selection, source resolution, URI grants and save destinations use
+libinfiniselect. The app reads its returned Android content URIs.
 `libinfiniselect` preserves authoritative resource identity separately from a
 current Android access URI and can resolve resources exposed by Infinifolder's
 provider. Infinifolder remains an optional companion: without it, Media retains
-its Android SAF and local-file workflows. See [storage integration](storage.md).
+the library-owned SAF/local-file fallback. Installed-Folder failures remain
+visible and never trigger an app-owned fallback picker. See [storage integration](storage.md).

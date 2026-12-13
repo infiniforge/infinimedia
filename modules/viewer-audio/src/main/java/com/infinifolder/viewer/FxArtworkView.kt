@@ -2,6 +2,7 @@ package com.infinifolder.viewer
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -29,6 +30,7 @@ import org.infiniforge.fx.api.FxRenderResult
 import org.infiniforge.fx.api.FxRenderTarget
 import org.infiniforge.fx.api.FxSampling
 import org.infiniforge.fx.api.FxTexture
+import org.infiniforge.fx.api.FxTriggerObserver
 import org.infiniforge.fx.gles.GlesFxEngine
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -47,9 +49,14 @@ internal class FxArtworkView @JvmOverloads constructor(
     @Volatile private var sourceImage = SourceImage(null, 0L, FxMetadataChannels())
     private var nextSourceRevision = 0L
     @Volatile private var graph = FxGraph("neutral-pass-through", emptyList(), emptyList())
+    @Volatile private var imageSourceWidthScale = 1f
     /** Pair of the requested graph and a lightning-only graph used if a filter graph fails. */
     @Volatile private var graphFallback: Pair<FxGraph, FxGraph>? = null
     @Volatile private var audio: AudioFrameMetadata? = null
+    @Volatile var onsetPresentation: (() -> OnsetPresentation?)? = null
+    @Volatile var triggerObserver: FxTriggerObserver? = null
+    @Volatile private var displayLeadNanos = 16_666_667L
+    @Volatile private var renderingEnabled = true
     @Volatile private var resumed = false
     @Volatile private var hostResumed = false
     @Volatile private var outputWidth = 0
@@ -68,20 +75,20 @@ internal class FxArtworkView @JvmOverloads constructor(
     @Volatile private var lastRenderAvailability: Boolean? = null
     @Volatile private var lastRenderDiagnosticKey: String? = null
     @Volatile private var audioDiagnosticState = ""
-    var onRenderAvailabilityChanged: ((Boolean) -> Unit)? = null
     private var frameIndex = 0L
     private var lastFrameNanos = 0L
     private var consecutiveRenderFailures = 0
 
     private val frameRunnable = Runnable {
         synchronized(frameLock) { frameScheduled = false }
-        if (!resumed) return@Runnable
+        if (!resumed || !hasRenderableGraph()) return@Runnable
         val rendered = renderFrame()
+        val graphHasOutput = hasRenderableGraph()
         if (rendered) consecutiveRenderFailures = 0
-        else if (resumed && sourceImage.bitmap != null && surfaceTexture != null && outputWidth > 0 && outputHeight > 0) {
+        else if (resumed && graphHasOutput && surfaceTexture != null && outputWidth > 0 && outputHeight > 0) {
             consecutiveRenderFailures++
         }
-        if (resumed && sourceImage.bitmap != null && surfaceTexture != null && outputWidth > 0 && outputHeight > 0) {
+        if (resumed && graphHasOutput && surfaceTexture != null && outputWidth > 0 && outputHeight > 0) {
             scheduleFrame(if (rendered) FRAME_INTERVAL_MS else FxRenderRetryDelay.forFailureCount(consecutiveRenderFailures))
         }
     }
@@ -97,21 +104,48 @@ internal class FxArtworkView @JvmOverloads constructor(
     fun setGraph(value: FxGraph, resetHistory: Boolean = false) {
         graphFallback = null
         graph = value
-        visibility = if (sourceImage.bitmap != null) VISIBLE else GONE
+        updateVisibility()
         if (resetHistory) pendingHistoryReset = FxDiscontinuity.TRACK_CHANGED
         requestFrame()
     }
 
-    fun setSourceBitmap(bitmap: Bitmap?) {
-        nextSourceRevision++
-        val palette = bitmap?.let(ArtworkPaletteDetector::detect) ?: ArtworkPalette(listOf(ArtworkPaletteColor.DEFAULT))
-        val channels = FxMetadataChannels(palette.toChannels())
-        sourceImage = SourceImage(bitmap, nextSourceRevision, channels)
-        audioDiagnosticState = ""
-        DiagnosticLog.record("audio.fx.source", "revision=$nextSourceRevision size=${bitmap?.width ?: 0}x${bitmap?.height ?: 0}")
-        setRenderAvailability(false)
-        visibility = if (bitmap == null) GONE else VISIBLE
+    fun setRenderingEnabled(enabled: Boolean) {
+        if (renderingEnabled == enabled) return
+        renderingEnabled = enabled
+        updateVisibility()
+        if (enabled) requestFrame() else cancelScheduledFrame()
+    }
+
+    private fun hasRenderableGraph(): Boolean = renderingEnabled && graph.nodes.isNotEmpty()
+
+    private fun updateVisibility() {
+        visibility = if (hasRenderableGraph()) VISIBLE else GONE
+    }
+
+    val hasSourceBitmap: Boolean get() = sourceImage.bitmap?.isRecycled == false
+
+    fun setImageSourceWidthScale(value: Float) {
+        imageSourceWidthScale = value.coerceIn(.1f, 1f)
         requestFrame()
+    }
+
+    fun setSourceBitmap(bitmap: Bitmap?) {
+        val usableBitmap = bitmap?.takeUnless { it.isRecycled }
+        if (sourceImage.bitmap === usableBitmap) return
+        nextSourceRevision++
+        val palette = usableBitmap?.let(ArtworkPaletteDetector::detect) ?: ArtworkPalette(listOf(ArtworkPaletteColor.DEFAULT))
+        val channels = FxMetadataChannels(palette.toChannels())
+        sourceImage = SourceImage(usableBitmap, nextSourceRevision, channels)
+        audioDiagnosticState = ""
+        DiagnosticLog.record("audio.fx.source", "revision=$nextSourceRevision size=${usableBitmap?.width ?: 0}x${usableBitmap?.height ?: 0}")
+        setRenderAvailability(false)
+        updateVisibility()
+        requestFrame()
+    }
+
+    fun updateDisplayLead() {
+        val refreshRate = display?.refreshRate ?: 60f
+        displayLeadNanos = (1_000_000_000.0 / refreshRate.coerceIn(30f, 240f)).toLong()
     }
 
     fun setAudioMetadata(value: AudioFrameMetadata?) {
@@ -217,7 +251,7 @@ internal class FxArtworkView @JvmOverloads constructor(
     }
 
     private fun requestFrame() {
-        if (!resumed || surfaceTexture == null) return
+        if (!resumed || !hasRenderableGraph() || surfaceTexture == null) return
         ensureRenderThread()
         scheduleFrame(0L)
     }
@@ -225,7 +259,7 @@ internal class FxArtworkView @JvmOverloads constructor(
     private fun scheduleFrame(delayMs: Long) {
         val handler = renderHandler ?: return
         synchronized(frameLock) {
-            if (frameScheduled || !resumed || surfaceTexture == null) return
+            if (frameScheduled || !resumed || !hasRenderableGraph() || surfaceTexture == null) return
             frameScheduled = true
             handler.postDelayed(frameRunnable, delayMs)
         }
@@ -271,17 +305,13 @@ internal class FxArtworkView @JvmOverloads constructor(
         val width = outputWidth
         val height = outputHeight
         val source = sourceImage
-        val bitmap = source.bitmap ?: run {
-            setRenderAvailability(false)
-            recordRenderStatus("waiting:source:${source.revision}", "audio.fx.render.waiting", "No source bitmap for revision=${source.revision}")
-            return false
-        }
-        if (width <= 0 || height <= 0 || bitmap.isRecycled) {
+        val bitmap = source.bitmap?.takeUnless { it.isRecycled }
+        if (width <= 0 || height <= 0 || source.bitmap?.isRecycled == true) {
             setRenderAvailability(false)
             recordRenderStatus(
-                "waiting:geometry:${source.revision}:$width:$height:${bitmap.isRecycled}",
+                "waiting:geometry:${source.revision}:$width:$height:${source.bitmap?.isRecycled == true}",
                 "audio.fx.render.waiting",
-                "Invalid render input source=${bitmap.width}x${bitmap.height} output=${width}x$height recycled=${bitmap.isRecycled}",
+                "Invalid render input source=${bitmap?.width ?: 0}x${bitmap?.height ?: 0} output=${width}x$height recycled=${source.bitmap?.isRecycled == true}",
             )
             return false
         }
@@ -304,51 +334,80 @@ internal class FxArtworkView @JvmOverloads constructor(
                 current.engine.resetHistory(reason)
                 pendingHistoryReset = null
             }
-            if (current.sourceTextureName == 0) {
-                val names = IntArray(1)
-                GLES30.glGenTextures(1, names, 0)
-                check(names[0] != 0) { "Unable to allocate source texture" }
-                current.sourceTextureName = names[0]
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, current.sourceTextureName)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-            }
-            if (source.revision != current.uploadedRevision || bitmap.width != current.uploadedWidth || bitmap.height != current.uploadedHeight) {
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, current.sourceTextureName)
-                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
-                current.uploadedRevision = source.revision
-                current.uploadedWidth = bitmap.width
-                current.uploadedHeight = bitmap.height
+            if (bitmap != null) {
+                if (current.sourceTextureName == 0) {
+                    val names = IntArray(1)
+                    GLES30.glGenTextures(1, names, 0)
+                    check(names[0] != 0) { "Unable to allocate source texture" }
+                    current.sourceTextureName = names[0]
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, current.sourceTextureName)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+                }
+                if (source.revision != current.uploadedRevision || bitmap.width != current.uploadedWidth || bitmap.height != current.uploadedHeight) {
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, current.sourceTextureName)
+                    val uploadBitmap = Bitmap.createBitmap(
+                        bitmap,
+                        0,
+                        0,
+                        bitmap.width,
+                        bitmap.height,
+                        Matrix().apply { setScale(1f, -1f) },
+                        true,
+                    )
+                    try {
+                        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uploadBitmap, 0)
+                    } finally {
+                        if (uploadBitmap !== bitmap) uploadBitmap.recycle()
+                    }
+                    current.uploadedRevision = source.revision
+                    current.uploadedWidth = bitmap.width
+                    current.uploadedHeight = bitmap.height
+                }
             }
 
             val now = System.nanoTime().coerceAtLeast(0L)
             val delta = if (lastFrameNanos == 0L) 0f else
                 ((now - lastFrameNanos).coerceAtLeast(0L) / 1_000_000_000f).coerceIn(0f, 0.1f)
             lastFrameNanos = now
-            val sourceCrop = ArtworkCropGeometry.centerCropSourceRect(bitmap.width, bitmap.height, width, height)
+            val sourceGeometry = bitmap?.let {
+                imageGeneratorGeometry(it.width, it.height, width, height, imageSourceWidthScale)
+            }
+            val sourceWidth = bitmap?.width ?: 1
+            val sourceHeight = bitmap?.height ?: 1
+            val displayTime = now + displayLeadNanos
+            val onsets = onsetPresentation?.invoke()?.at(displayTime)
+            val baseAudio = audio?.takeIf { now >= it.timestampNanos && now - it.timestampNanos <= AUDIO_MAX_AGE_NANOS }
+            val events = onsets?.events.orEmpty()
+            val frameAudio = if (events.isEmpty()) baseAudio else
+                (baseAudio ?: AudioFrameMetadata(displayTime)).withOnsets(events)
             val frame = FxFrameInput(
-                presentationTimeNanos = now,
+                presentationTimeNanos = displayTime,
                 deltaTimeSeconds = delta,
                 frameIndex = frameIndex++,
                 geometry = FxGeometry(
-                    sourceWidth = bitmap.width,
-                    sourceHeight = bitmap.height,
+                    sourceWidth = sourceWidth,
+                    sourceHeight = sourceHeight,
                     destinationWidth = width,
                     destinationHeight = height,
-                    contentRect = sourceCrop,
-                    displayRect = FxRect(0f, 0f, 1f, 1f),
+                    contentRect = sourceGeometry?.first ?: FxRect(0f, 0f, 1f, 1f),
+                    displayRect = sourceGeometry?.second ?: FxRect(0f, 0f, 1f, 1f),
                 ),
-                sourceTexture = FxTexture(
-                    name = current.sourceTextureName,
-                    width = bitmap.width,
-                    height = bitmap.height,
-                    alphaMode = if (bitmap.isPremultiplied) FxAlphaMode.PREMULTIPLIED else FxAlphaMode.STRAIGHT,
-                    colorEncoding = FxColorEncoding.SRGB,
-                    sampling = FxSampling.LINEAR,
-                ),
-                audio = audio?.takeIf { now >= it.timestampNanos && now - it.timestampNanos <= AUDIO_MAX_AGE_NANOS },
+                sourceTexture = bitmap?.let {
+                    FxTexture(
+                        name = current.sourceTextureName,
+                        width = it.width,
+                        height = it.height,
+                        alphaMode = if (it.isPremultiplied) FxAlphaMode.PREMULTIPLIED else FxAlphaMode.STRAIGHT,
+                        colorEncoding = FxColorEncoding.SRGB,
+                        sampling = FxSampling.LINEAR,
+                    )
+                },
+                audio = frameAudio,
+                onsetEpoch = onsets?.epoch ?: 0L,
+                triggerObserver = triggerObserver,
                 channels = source.channels,
             )
             val requestedGraph = graph
@@ -448,7 +507,6 @@ internal class FxArtworkView @JvmOverloads constructor(
             lastRenderAvailability = available
         }
         DiagnosticLog.record("audio.fx.render.availability", "available=$available")
-        post { onRenderAvailabilityChanged?.invoke(available) }
     }
 
     private class EglSession private constructor(
@@ -530,4 +588,25 @@ internal class FxArtworkView @JvmOverloads constructor(
         private fun eglFailure(operation: String): String =
             "$operation failed with EGL error 0x${EGL14.eglGetError().toString(16)}"
     }
+}
+
+internal fun imageGeneratorGeometry(
+    sourceWidth: Int,
+    sourceHeight: Int,
+    outputWidth: Int,
+    outputHeight: Int,
+    widthScale: Float,
+): Pair<FxRect, FxRect> {
+    val displayedWidth = (outputWidth * widthScale).toInt().coerceIn(1, outputWidth)
+    val displayedHeight = (displayedWidth * sourceHeight.toFloat() / sourceWidth).toInt().coerceAtLeast(1)
+    val visibleHeight = displayedHeight.coerceAtMost(outputHeight)
+    val visibleSourceHeight = visibleHeight.toFloat() / displayedHeight
+    val cropBottom = (1f - visibleSourceHeight) / 2f
+    val cropTop = cropBottom + visibleSourceHeight
+    val displayLeft = (outputWidth - displayedWidth) / (2f * outputWidth)
+    val displayBottom = (outputHeight - visibleHeight) / (2f * outputHeight)
+    val displayRight = displayLeft + displayedWidth.toFloat() / outputWidth
+    val displayTop = displayBottom + visibleHeight.toFloat() / outputHeight
+    return FxRect(0f, cropBottom, 1f, cropTop) to
+        FxRect(displayLeft, displayBottom, displayRight, displayTop)
 }

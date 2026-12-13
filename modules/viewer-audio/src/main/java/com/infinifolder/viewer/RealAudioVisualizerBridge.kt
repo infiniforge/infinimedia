@@ -10,7 +10,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 /** Receives decoded playback PCM and exposes measurements to the visualizer views. */
-class RealAudioVisualizerBridge(
+class RealAudioVisualizerBridge internal constructor(
+    private val diagnostics: OnsetDiagnostics = OnsetDiagnostics(),
     private val onUpdate: (() -> Unit)? = null
 ) {
     private var analyzer: AudioAnalysisSession? = null
@@ -18,7 +19,8 @@ class RealAudioVisualizerBridge(
     private var generation = 0L
     private val tempoEstimator = AudioTempoEstimator()
     @Volatile private var tempoBpm: Float? = null
-    @Volatile private var latestTempoOnset: org.infiniforge.fx.api.FxAudioEvent? = null
+    @Volatile internal var onsetPresentation = OnsetPresentation()
+        private set
     @Volatile var hasStereoVu: Boolean = false
         private set
 
@@ -40,7 +42,7 @@ class RealAudioVisualizerBridge(
     }
 
     @Synchronized
-    fun attach(source: AudioPlayerService.AnalysisSource, playback: () -> Pair<Boolean, Long>) {
+    internal fun attach(source: AudioPlayerService.AnalysisSource, presentation: () -> AudioPresentation) {
         if (source.id == sourceId && analyzer != null) return
         detach()
         sourceId = source.id
@@ -48,21 +50,12 @@ class RealAudioVisualizerBridge(
         val onFailure: (String, Throwable) -> Unit = { message, error ->
             com.infinifolder.storage.DiagnosticLog.record("audio.visualizer.failure", message, error)
         }
-        val onSamples: (FloatArray, Int, Int) -> Unit = samples@{ samples, channels, rate ->
+        val onSamples: (FloatArray, Int, Int, Long) -> Unit = samples@{ samples, channels, rate, positionMs ->
             synchronized(this) {
                 if (generation != thisGeneration) return@samples
                 val levels = AudioSignalAnalysis.pcm(samples, channels, rate, waveformPoints, rawBands)
-                val (_, positionMs) = playback()
                 val tempo = tempoEstimator.update(positionMs, rawBands)
                 tempoBpm = tempo.bpm
-                val onsetId = tempo.onsetSequence
-                if (onsetId != null) {
-                    latestTempoOnset = org.infiniforge.fx.api.FxAudioEvent(
-                        id = onsetId,
-                        timestampNanos = System.nanoTime().coerceAtLeast(0L),
-                        strength = tempo.onsetStrength,
-                    )
-                }
                 hasStereoVu = levels.stereo
                 vuLeft = (levels.left.rms * 1.8f).coerceIn(0f, 1f)
                 vuRight = (levels.right.rms * 1.8f).coerceIn(0f, 1f)
@@ -72,8 +65,13 @@ class RealAudioVisualizerBridge(
                 mainHandler.post(updateRunnable)
             }
         }
-        val next = source.resource?.let { AudioProcessing.createAnalyzer(it, playback, onFailure, onSamples) }
-            ?: AudioProcessing.createAnalyzer(source.path, playback, onFailure, onSamples)
+        val next = source.resource?.let {
+            PcmVisualizationAnalysis(it, presentation, onsetPresentation, diagnostics, onSamples, onFailure)
+        } ?: AudioProcessing.createAnalyzer(source.path, {
+            presentation().let { (it.rate > 0f) to (it.mediaUs / 1_000L) }
+        }, onFailure) { pcm, channels, rate ->
+            onSamples(pcm, channels, rate, presentation().mediaUs / 1_000L)
+        }
         analyzer = next
         next.start()
     }
@@ -84,14 +82,12 @@ class RealAudioVisualizerBridge(
         analyzer?.stop()
         analyzer = null
         sourceId = -1
+        onsetPresentation = OnsetPresentation()
         mainHandler.removeCallbacks(updateRunnable)
         reset()
     }
 
     fun getTempoBpm(): Float? = tempoBpm
-
-    fun getRecentTempoOnset(nowNanos: Long = System.nanoTime()): org.infiniforge.fx.api.FxAudioEvent? =
-        latestTempoOnset?.takeIf { nowNanos >= it.timestampNanos && nowNanos - it.timestampNanos <= 450_000_000L }
 
     @Synchronized
     fun reset() {
@@ -99,7 +95,6 @@ class RealAudioVisualizerBridge(
         waveformPoints.fill(0f)
         tempoEstimator.reset()
         tempoBpm = null
-        latestTempoOnset = null
         vuLeft = 0f; vuRight = 0f; peakVuLeft = 0f; peakVuRight = 0f
         hasStereoVu = false
     }

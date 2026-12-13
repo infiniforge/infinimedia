@@ -10,59 +10,115 @@ Reusable decoding, synthesis and timing belong to libinfinisound/libinfinivideo.
 
 ## Visualization pipeline
 
-The media pane runs libinfinifx over album art and static images. Artwork fills
-the pane with a centered crop by default. Square art on a 16:9 pane is fitted to
-pane width; its Y begins 7/32 of the pane width above the top edge, cropping
-7/32 from each vertical edge. The editable chain initially contains album-art
-rotozoom, CRT, water refraction, and lightning spectrum. Lightning is a normal
-generator stage that alpha-composites over the current image at its chain
-position. Each row has an effect dropdown plus ✏️ edit, ⬆️ up, ⬇️ down, and 🗑️ delete buttons. Edit exposes the effect's declared parameters; Add effect at the bottom appends stages up to 12 total. Its antialiased bright core is about 1.4 output pixels
-at nominal scale, with seeded random motion and six side tendrils plus shorter
-twigs per trace by default. It draws no filled bar boxes; its colors cycle
-through the eight most popular colors detected from a deterministic six-bit RGB
-quantization of the artwork.
-The MTV-style metadata
-label is player UI outside the graph, so it never consumes or reduces the
-effects' render area; it stays above the artwork, FX output, and spectrum.
-Fullscreen stays active while the queue advances between songs and ends when the
-user exits fullscreen or clears the queue.
+The audio visualizer is an ordered generator/filter graph. Its first preset and
+fresh default, **Audio Line Art**, follows the screenshot's order:
+`generator:parametric-curve → generator:oscilloscope →
+generator:lightning-spectrum → distort:rotozoom → distort:kaleidoscope`.
+Manual audio input gain starts at 1.0×, with an optional Auto gain checkbox.
+The editor can save named presets, including stage parameters and gain settings,
+to InfiniMedia's private app storage. The graph has no implicit album-art layer;
+album art appears only when an explicit image generator is present.
 
-Rotozoom rotates at its configured base rate for 120 BPM; its animation uses
-monotonic render timestamps, smoothly scales with estimated tempo (0.5x–2x),
-and clamps angular speed to ±4 rad/s. Kaleidoscope also rotates autonomously
-with its own phase and optional tempo/audio modulation. Low-band transient
-events also smoothly pulse rotozoom zoom and rotation.
-Tempo and transient estimates come from libinfinisound's existing PCM/spectrum
-analysis; no second decoder is added.
-The label background is about 15% opaque black. On audio tracks longer than 22
-seconds it holds for 10 seconds, fades out over 1 second, then fades back in
-over 1 second starting 11 seconds before the end. Short tracks keep it visible
+Each image generator's Properties button exposes shared `widthScale`: `1.0`
+makes the image as wide as the output, `0.5` makes it half as wide, and height
+follows the image aspect ratio. The image is centered and drawn once; if the
+result is taller than the output, the host center-crops the vertical overflow.
+The player uses an opaque window. Fullscreen media uses a black backdrop and
+the normal player uses the active app theme.
+
+The preset picker lists Audio Line Art and Rainbow Lightning, followed by saved
+presets and the current chain. Rainbow Lightning layers Fire, Beat lightning,
+Kaleidoscope, and Hue shift cycling at 120°/s. A second Beat lightning
+stage draws natural-colored bolts over the cycling background.
+**Random preset every song** chooses from the built-in and saved presets when a
+new audio track starts. Save current chain stores a named copy. Delete removes a
+selected user preset. Every chain row has a dropdown, ⚙️ Properties, ⬆️, ⬇️, and 🗑️ controls.
+The insert controls let you choose any available generator or filter and place it at
+the start, between stages, or at the end; row dropdowns can replace any slot.
+There is no legacy 12-stage app cap, and generators or filters can be repeated.
+The chain list is capped at 64 items, and the host validates that its expanded
+graph stays within libinfinifx's 64-node and 128-connection limits. Repeated image generators share
+the source image's widthScale. Generator outputs are alpha-composited at their
+position; filters consume the preceding chain output. A filter placed before the
+first generator currently remains in the editor but is omitted from Media's
+render graph. The host does not capture the wallpaper/current screen to supply
+as an initial image. The player metadata label remains a separate UI element
+above the graph.
+
+The FX editor offers **Lightning spectrum**, **Beat lightning**, and **Lightning bolt**.
+The spectrum maps 16 frequency bands to staggered bolt heights and takes its
+colors from the artwork palette. Set `idleHeight` to zero to let silent bands
+fade out completely. Beat lightning follows attacks detected in decoded PCM.
+Each layer’s **Properties** includes sensitivity, cooldown, and strength
+response. Stronger attacks can produce brighter and longer strikes.
+The FX editor’s **Onset diagnostics overlay** shows flux, coverage, band
+thresholds, and the accepted or rejected strikes.
+Lightning bolt repeatedly strikes between two configurable points. Both
+single-bolt generators offer RGB afterglow controls in Properties.
+**Hue shift** recolors the preceding image or generated layers while preserving
+transparency. In Properties, set **Degrees** for a fixed offset or enable **Auto
+rotate** to cycle continuously from that offset. **Rotation speed** defaults to
+60°/s, with negative values cycling in reverse.
+The library also offers an audio oscilloscope from up to 128 signed waveform samples, an audio-reactive parametric curve, and a procedural plasma generator. Media forwards waveform samples from its existing PCM analysis snapshot; the FX library does no audio capture or analysis.
+Rotozoom keeps its configured rotation speed steady; an estimated tempo phase
+pulses its zoom smoothly. If tempo phase is unavailable, an attack/release-smoothed
+bass envelope modulates zoom. Kaleidoscope rotates autonomously with its own
+phase and optional tempo/audio modulation. Media derives the phase from the
+existing BPM estimate and playback-position deltas; it follows tempo but does not
+claim to identify the track's exact downbeat.
+The MTV-style lower third places a square album-art thumbnail before the
+five-row label. The thumbnail matches the rendered text block's height and
+shares its fade. Its background is about 15% opaque black. On audio tracks
+longer than 22 seconds it holds for 10 seconds, fades out over 1 second, then
+fades back in over 1 second starting 11 seconds before the end. Short tracks keep it visible
 throughout; tracks without a known duration fade it out after 10 seconds and
 cannot schedule the end fade-in. Seeking uses playback position to restore the
 matching opacity.
 
-The FX editor lists the available library effects and the active ordered chain.
-Each chain row has an effect dropdown and ✏️, ⬆️, ⬇️, and 🗑️ action buttons.
-Edit exposes that effect's declared parameters; the Add effect dropdown at the
-bottom appends stages up to 12 total. The selection persists across tracks.
-Fire and lightning are generator stages with explicit alpha composition.
-Lightning is included last by default and can be replaced or deleted like any
-other chain item. The spectrum generator maps the normalized 16 PCM bands to
-thin antialiased electric lightning spanning the full output width and height by
-default; seeded random paths grow six tendrils and short twigs per trace. No filled bar boxes are drawn. Lightning colors use the artwork's top detected palette colors; present zero-valued bands have zero height. Its full-width segmented fallback is anchored at the
-pane's bottom edge until the first GPU frame swaps successfully, and
-returns if the graph cannot render. Tap the
-visual pane to reveal EDIT FX beside the full-screen button. The editor shows the active chain and available filters, with dark dropdowns
-for replacing/deleting stages and appending new ones.
+The FX editor lists the available effects and active chain. Each item has a
+dropdown, ⚙️ Properties, move-up, move-down, and delete controls. Properties
+shows that item's parameters; Insert lets you choose a position anywhere in
+the chain, without the former 12-item cap; the chain still obeys the graph limits above. The image generator exposes the output-width
+fraction described above. Fire and lightning are optional generators that can
+be placed at any chain position.
+The audio artwork pane has no always-visible album-art layer or separate spectrum
+overlay; artwork appears only through an explicit image generator. The legacy
+`VisualizerView` remains in the player console. If the configured graph fails
+while lightning remains in the chain, the renderer can retry that generator alone.
+Tap the visual pane to reveal the FX editor beside the full-screen button.
 
-Animated image, video, ANSI, and ANSI Music continue on their existing
-presentation paths. The GLES 3 backend accepts 2D textures; video currently
-uses an external OES texture and has not been adapted. GPU appearance,
+The picker also exposes the library text-scroller generator, but Media currently
+does not supply its required `FxTextInput`; that item cannot render until the
+host adapter provides text data. Static images, animated images, video, ANSI,
+and ANSI Music continue on their existing presentation paths. The GLES 3 backend
+accepts 2D textures; video currently uses an external OES texture and has not
+been adapted. GPU appearance,
 orientation, timing and performance still need device verification in this
 checkout. See [visualization integration status](docs/visualization-prototypes.md)
 and [architecture](docs/architecture.md).
 
+## Cast to a screen
+
+Choose **Google Cast** in the player or **Cast** in the standalone video
+viewer. Receivers with video output play the selected audio visualization
+and song together as a 512×288, 20 fps HLS stream. The phone renders the active
+FX chain and encodes short H.264/AAC segments, preparing up to two ahead of the
+receiver's request. Receiver buffering
+can delay edits made while a song is playing. Screen receivers play
+compatible MP4 and WebM videos with the original audio. Cast codec support
+varies by receiver. While video is active on the receiver, the phone shows a
+TV icon in its visual pane and pauses local FX rendering. Speaker-only
+receivers use the audio stream.
+
+If visualization encoding or loading fails, the player reports it and retries
+with audio. The sender must remain reachable over the local network. Android
+encoder behavior and end-to-end receiver playback require device testing.
+
 ## Storage identities and playlists
+
+Use **Clear** above the docked playlist, **Player → Clear playlist…**, or
+**Playlist → Remove… → Clear playlist…** to stop playback and empty the
+working queue.
 
 InfiniMedia keeps each resource's authoritative URI separate from its current
 Android content URI. The authoritative URI is used in queue snapshots and saved
@@ -268,9 +324,9 @@ random-pipeline and audio-metadata adapter checks. This is not device visual or
 GLES performance acceptance; see [visualization integration status](docs/visualization-prototypes.md).
 
 
-## InfiniFX display and motion follow-up — 2026-11-21
+## InfiniFX display and motion follow-up — historical checkpoint, 2026-11-21
 
-The graph defaults to 100% output width and height with no outer inset. It renders only thin, screen-space-antialiased lightning traces at 20× animation speed, with seeded-random spines, six tendrils and shorter twigs per trace by default; each frequency column uses one of up to eight popular colors from a deterministic 32×32 sample quantized to six-bit RGB, deduplicated by color bin, and ranked by frequency. Present zero-valued frequency bands have zero height; the idle baseline applies only when band data is missing. Rotozoom smooths tempo and audio modulation, integrates a continuous rotation phase, and clamps its rate to ±4 rad/s.
+At that checkpoint, the graph defaulted to 100% output width and height with no outer inset. It rendered thin, screen-space-antialiased lightning traces at 20× animation speed, with seeded-random spines, six tendrils and shorter twigs per trace by default; each frequency column used one of up to eight popular colors from a deterministic 32×32 sample quantized to six-bit RGB, deduplicated by color bin, and ranked by frequency. Present zero-valued frequency bands had zero height at that library revision; the idle baseline applied only when band data was missing. Rotozoom smoothed tempo and audio modulation, integrated a continuous rotation phase, and clamped its rate to ±4 rad/s.
 The library update is pinned at `4b0955cec4ced121ab69f5dd06c9006bbccceb5f`.
 The standalone app build passed 133 viewer-audio tests and assembled the debug
 APK. The artwork view resumes its render loop after fullscreen reparenting and

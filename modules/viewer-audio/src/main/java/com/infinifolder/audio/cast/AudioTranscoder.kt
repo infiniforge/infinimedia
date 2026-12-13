@@ -2,11 +2,14 @@ package com.infinifolder.audio.cast
 
 import android.content.Context
 import android.net.Uri
+import com.infinifolder.audio.AudioPreparationRequiredException
 import com.infinifolder.audio.AudioProcessing
 import com.infinifolder.audio.AudioWaveSource
 import com.infinifolder.audio.PcmOutputOptions
 import com.infinifolder.viewer.AudioPlaybackInput
 import com.infinifolder.viewer.AudioTrack
+import com.infinifolder.viewer.PlaylistMediaKind
+import com.infinifolder.viewer.VideoPlaybackInput
 import io.github.gretchycat.infinistream.*
 import java.io.Closeable
 import java.io.EOFException
@@ -19,7 +22,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Receiver format policy and host-owned source leases. All PCM conversion is in Sound;
- * HTTP requests borrow positional views of the same encoded or decoded source.
+ * HTTP requests borrow views of the same encoded or decoded source.
  */
 object AudioTranscoder {
 
@@ -72,17 +75,41 @@ object AudioTranscoder {
         }
     }
 
+    internal fun videoMimeType(track: AudioTrack): String? {
+        val mime = track.sourceMimeType?.substringBefore(';')?.lowercase(Locale.ROOT)
+        if (mime == "video/mp4" || mime == "video/webm") return mime
+        return when (track.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+            "mp4", "m4v" -> "video/mp4"
+            "webm" -> "video/webm"
+            else -> null
+        }
+    }
+
+    internal fun castMimeType(track: AudioTrack): String = if (track.mediaKind == PlaylistMediaKind.VIDEO) {
+        videoMimeType(track) ?: throw IOException("Cast requires a supported MP4 or WebM video")
+    } else getMimeType(track.uri, track.fileName)
+
     internal fun open(context: Context, track: AudioTrack, cancelled: () -> Boolean): PreparedAudio {
         if (cancelled() || Thread.currentThread().isInterrupted) throw InterruptedIOException("Cast source cancelled")
         val rawHint = track.decoderExtension != null
-        val direct = !rawHint && isDirectlyPlayableByCast(track.uri,track.fileName)
+        val video = track.mediaKind == PlaylistMediaKind.VIDEO
+        val direct = video || !rawHint && isDirectlyPlayableByCast(track.uri,track.fileName)
+        val mime = castMimeType(track)
+        if (direct && track.startByte <= 0 && track.lengthBytes <= 0) {
+            val input = VideoPlaybackInput.open(context, track.uri)
+            val resource = object : SourceResource by input.resource {
+                override val metadata = input.resource.metadata.copy(name = track.fileName,
+                    content = input.resource.metadata.content.copy(mimeType = mime))
+            }
+            return PreparedAudio(resource, input)
+        }
         val input = AudioPlaybackInput.open(context,track.uri,track.fileName,
             requiresFile = rawHint, metadataOnly = direct)
         var wave: AudioWaveSource? = null
         var scratch: File? = null
         var sourceSlice: File? = null
         try {
-            if (direct) return PreparedAudio(window(input.resource,track,getMimeType(track.uri,track.fileName)),input)
+            if (direct) return PreparedAudio(window(input.resource, track, mime),input)
             scratch = File.createTempFile("cast_pcm_", ".wav", context.cacheDir)
             wave = if (rawHint) {
                 val staged = input.file ?: throw IOException("Raw image audio requires a staged file")
@@ -135,6 +162,8 @@ object AudioTranscoder {
                     throw cancel
                 } catch (tooLarge: ContinuousStreamTooLargeException) {
                     throw tooLarge
+                } catch (requiresPreparation: AudioPreparationRequiredException) {
+                    throw requiresPreparation
                 } catch (error: Exception) {
                     skipped += track
                     com.infinifolder.storage.DiagnosticLog.record("cast.continuous.track.skipped", "file=${track.fileName}", error)
@@ -166,14 +195,13 @@ object AudioTranscoder {
 
     private class PreparedPcmTrack(
         val wave: AudioWaveSource,
-        private val input: AudioPlaybackInput,
-        private val slice: File?,
+        private val input: Closeable,
         private val scratch: File?,
         val frames: Long
     ) : Closeable {
         override fun close() {
             try { wave.close() } finally {
-                try { input.close() } finally { slice?.delete(); scratch?.delete() }
+                try { input.close() } finally { scratch?.delete() }
             }
         }
     }
@@ -182,24 +210,27 @@ object AudioTranscoder {
         cancelled: () -> Boolean = { Thread.currentThread().isInterrupted }): PreparedPcmTrack {
         val hasByteRange = track.startByte > 0 || track.lengthBytes > 0
         val needsFile = hasByteRange || track.decoderExtension != null
-        val input = AudioPlaybackInput.open(context, track.uri, track.fileName, requiresFile = needsFile)
-        var slice: File? = null
+        // Building an optional Cast timeline must leave unstreamable tracks on the
+        // individual item path instead of staging or rendering them up front.
+        if (needsFile) throw AudioPreparationRequiredException(track.fileName)
+        val directInput = VideoPlaybackInput.open(context, track.uri)
+        if (Capability.POSITIONAL_READ !in directInput.resource.metadata.capabilities ||
+            directInput.resource.metadata.length == null) {
+            directInput.close()
+            throw AudioPreparationRequiredException(track.fileName)
+        }
         var scratch: File? = null
         var wave: AudioWaveSource? = null
         try {
             scratch = File.createTempFile("cast_pcm_", ".wav", context.cacheDir)
-            wave = if (needsFile) {
-                val staged = input.file ?: throw IOException("Byte-range audio input requires a staged file")
-                slice = slice(staged, track, context.cacheDir)
-                AudioProcessing.openWaveSource(slice, scratch, PcmOutputOptions(
-                    bitsPerSample = CAST_BITS, sampleRate = CAST_SAMPLE_RATE, channels = CAST_CHANNELS), cancelled)
-            } else input.openWaveSource(scratch, reportDiagnostics = false, cancelled = cancelled,
-                outputOptions = PcmOutputOptions(bitsPerSample = CAST_BITS, sampleRate = CAST_SAMPLE_RATE, channels = CAST_CHANNELS))
+            wave = AudioProcessing.openWaveSource(directInput.resource, scratch,
+                PcmOutputOptions(bitsPerSample = CAST_BITS, sampleRate = CAST_SAMPLE_RATE, channels = CAST_CHANNELS),
+                cancelled, allowFullPreparation = false)
             val frames = wave.preparation.format.totalFrames ?: throw IOException("Decoder did not provide an exact PCM frame count")
             if (frames <= 0) throw IOException("Decoder produced no PCM frames")
-            return PreparedPcmTrack(wave, input, slice, scratch, frames)
+            return PreparedPcmTrack(wave, directInput, scratch, frames)
         } catch (error: Throwable) {
-            try { wave?.close() } finally { try { input.close() } finally { slice?.delete(); scratch?.delete() } }
+            try { wave?.close() } finally { try { directInput.close() } finally { scratch?.delete() } }
             throw error
         }
     }
@@ -375,7 +406,7 @@ object AudioTranscoder {
         } catch (error: Throwable) { output.delete(); throw error }
     }
 
-    internal class PreparedAudio(val resource: SourceResource, private val input: AudioPlaybackInput,
+    internal class PreparedAudio(val resource: SourceResource, private val input: Closeable,
         private val wave: AudioWaveSource? = null, private val scratch: File? = null,
         private val sourceSlice: File? = null) : Closeable {
         override fun close() {
@@ -391,7 +422,7 @@ object AudioTranscoder {
         val available = total-start
         val size = if (track.lengthBytes > 0) minOf(track.lengthBytes,available) else available
         val description = original.copy(name = track.fileName,length = size,
-            content = original.content.copy(kind = DataKind.ENCODED_AUDIO,mimeType = mime),
+            content = original.content.copy(kind = if (mime.startsWith("video/")) DataKind.BYTES else DataKind.ENCODED_AUDIO, mimeType = mime),
             ownership = Ownership.BORROWED,
             capabilities = setOf(Capability.READ,Capability.POSITIONAL_READ,Capability.KNOWN_LENGTH,Capability.REOPEN),
             provenance = if (start == 0L && size == total) original.provenance else original.provenance.copy(

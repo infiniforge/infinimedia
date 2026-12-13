@@ -126,6 +126,7 @@ class AudioPlayerService : Service() {
         const val ACTION_CLOSE = "com.infinifolder.viewer.ACTION_CLOSE"
         const val ACTION_LOAD = "com.infinifolder.viewer.ACTION_LOAD"
         const val ACTION_RESTORE = "com.infinifolder.viewer.ACTION_RESTORE"
+        internal const val ACTION_CLEAR_PLAYLIST = "com.infinifolder.viewer.ACTION_CLEAR_PLAYLIST"
         private const val POSITION_PERSIST_INTERVAL_MS = 5_000L
         private val listeners = mutableListOf<AudioPlayerListener>()
         @Volatile var currentService: AudioPlayerService? = null
@@ -149,11 +150,10 @@ class AudioPlayerService : Service() {
     }
     private var mediaPlayer: MediaPlayer? = null
     private val equalizerController by lazy { AudioEqualizerController(applicationContext) }
-    private var currentStream: java.io.FileInputStream? = null
+    private var currentEncodedAudio: com.infinifolder.audio.engine.EncodedAudioPlayback.Lease? = null
     private var currentPcmSource: com.infinifolder.audio.AudioWaveSource? = null
     private data class PendingSeek(val playerId: Int, val targetMs: Int, val startedMs: Long)
     private var pendingSeek: PendingSeek? = null // Guarded by playerLock; Android may coalesce seeks.
-    private var currentPfd: android.os.ParcelFileDescriptor? = null
     private var currentDecodedFile: File? = null
     private val gaplessExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "AudioGaplessPreload").apply { isDaemon = true }
@@ -168,14 +168,12 @@ class AudioPlayerService : Service() {
         val player: MediaPlayer,
         val source: AudioPlaybackInput,
         val stagedFile: File?,
-        val playbackFile: File,
         val decodedFile: File?,
-        val decodeEngine: String,
-        val pcmSource: com.infinifolder.audio.AudioWaveSource
+        val output: PlaybackOutput,
     ) {
         fun release() {
-            runCatching { pcmSource.close() }
             runCatching { player.release() }
+            output.close()
             runCatching { decodedFile?.delete() }
             if (stagedFile != null && stagedFile != source.file) runCatching { stagedFile?.delete() }
             runCatching { source.close() }
@@ -220,6 +218,35 @@ class AudioPlayerService : Service() {
     val currentDuration: Int
         get() = if (com.infinifolder.audio.cast.CastManager.isCasting) com.infinifolder.audio.cast.CastManager.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             else synchronized(playerLock) { runCatching { mediaPlayer?.duration ?: 0 }.getOrDefault(0) }
+    private var analysisSeekRevision = 0L // Guarded by playerLock.
+
+    @Suppress("DEPRECATION")
+    internal fun audioPresentation(sourceId: Long): AudioPresentation = synchronized(playerLock) {
+        val now = System.nanoTime()
+        val player = mediaPlayer
+        if (analysisSource?.id != sourceId || player == null)
+            return@synchronized AudioPresentation(0L, now, 0f, analysisSeekRevision)
+        val seek = pendingSeek
+        if (seek?.playerId == System.identityHashCode(player))
+            return@synchronized AudioPresentation(seek.targetMs * 1_000L, now, 0f, analysisSeekRevision)
+        val timestamp = runCatching { player.timestamp }.getOrNull()
+        val playing = runCatching { player.isPlaying }.getOrDefault(false)
+        if (timestamp != null && timestamp.anchorMediaTimeUs >= 0L) {
+            val anchor = if (Build.VERSION.SDK_INT >= 29) timestamp.anchorSystemNanoTime
+                else timestamp.anchorSytemNanoTime
+            if (anchor > 0L && kotlin.math.abs(now - anchor) < 1_000_000_000L) {
+                val rate = if (playing) timestamp.mediaClockRate else 0f
+                val position = AudioPresentation(timestamp.anchorMediaTimeUs, anchor, rate, analysisSeekRevision)
+                // Normalize the estimate to the query time so the reader compares
+                // consecutive positions on the same basis as the render thread.
+                return@synchronized position.copy(mediaUs = position.mediaAt(now), systemNanos = now)
+            }
+        }
+        val position = runCatching { player.currentPosition.toLong() * 1_000L }.getOrDefault(0L)
+        AudioPresentation(position, now, if (playing) playbackSpeed else 0f,
+            analysisSeekRevision, "Playback position estimate")
+    }
+
     data class AnalysisSource(val id: Long, val path: String,
         val resource: io.github.gretchycat.infinistream.SourceResource? = null)
     @Volatile var analysisSource: AnalysisSource? = null
@@ -273,6 +300,8 @@ class AudioPlayerService : Service() {
     private var stagedTempFile: File? = null
     private var stagedSource: AudioPlaybackInput? = null
     private val loadCounter = AtomicLong(0L)
+    private val trackPlaybackCounter = AtomicLong(0L)
+    internal val trackPlaybackRevision: Long get() = trackPlaybackCounter.get()
     private val analysisSourceCounter = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val playlistStore by lazy { AudioPlaylistStore(applicationContext) }
@@ -281,6 +310,8 @@ class AudioPlayerService : Service() {
         Thread(runnable, "AudioPlaylistPersistence").apply { isDaemon = true }
     }.apply { removeOnCancelPolicy = true }
     private var pendingPlaylistPersistence: ScheduledFuture<*>? = null
+    private var playlistSnapshotRevision = 0L // Guarded by playlist.
+    private var scheduledPlaylistSnapshotRevision = 0L // Guarded by playlistPersistenceLock.
     private var lastPositionPersistElapsed = 0L
     @Volatile private var restoredPlaylist = false
     @Volatile private var restorePositionTrack: AudioTrack? = null
@@ -367,6 +398,12 @@ class AudioPlayerService : Service() {
                 }
             }
             ACTION_RESTORE -> if (!restoredPlaylist && synchronized(playlist) { playlist.isEmpty() }) stopSelf()
+            ACTION_CLEAR_PLAYLIST -> {
+                val removed = clearPlaylist()
+                android.widget.Toast.makeText(this,
+                    if (removed > 0) "Playlist cleared" else "The playlist is already empty",
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
         }
         return START_NOT_STICKY
     }
@@ -416,9 +453,9 @@ class AudioPlayerService : Service() {
         val observedPosition = if (hasPlayer || com.infinifolder.audio.cast.CastManager.isCasting)
             currentPosition else lastKnownPositionMs
         val position = (positionMs ?: restoredPosition ?: observedPosition).coerceAtLeast(0)
-        lastKnownPositionMs = if (playlist.isEmpty()) 0 else position
-        val snapshot = synchronized(playlist) {
-            SavedAudioPlaylist(
+        val (revision, snapshot) = synchronized(playlist) {
+            lastKnownPositionMs = if (playlist.isEmpty()) 0 else position
+            ++playlistSnapshotRevision to SavedAudioPlaylist(
                 tracks = playlist.map { it.copy(artwork = null, directoryArtwork = null) },
                 originalTracks = originalPlaylist.map { it.copy(artwork = null, directoryArtwork = null) },
                 currentIndex = currentIndex,
@@ -427,7 +464,9 @@ class AudioPlayerService : Service() {
             )
         }
         synchronized(playlistPersistenceLock) {
-            if (playlistPersistenceExecutor.isShutdown) return
+            if (playlistPersistenceExecutor.isShutdown || revision <= scheduledPlaylistSnapshotRevision) return
+            // An older worker snapshot must never replace a newer queue on disk.
+            scheduledPlaylistSnapshotRevision = revision
             pendingPlaylistPersistence?.cancel(false)
             val task = try {
                 playlistPersistenceExecutor.schedule({
@@ -553,6 +592,20 @@ class AudioPlayerService : Service() {
         scheduleGapless()
     }
 
+    private var pendingCastVideoStart: Pair<Uri, Pair<Long, Boolean>>? = null
+
+    internal fun selectVideoForCast(track: AudioTrack, start: Pair<Long, Boolean>) {
+        pendingCastVideoStart = track.authoritativeUri to start
+        var index = synchronized(playlist) { playlist.indexOfFirst { sameTrack(it, track) } }
+        if (index < 0) {
+            val wasEmpty = synchronized(playlist) { playlist.isEmpty() }
+            enqueue(track)
+            if (wasEmpty) return
+            index = synchronized(playlist) { playlist.indexOfFirst { sameTrack(it, track) } }
+        }
+        if (index >= 0) jumpTo(index)
+    }
+
     fun enqueue(track: AudioTrack) {
         if (PlaylistExpander.isPlaylist(track.uri, track.title)) {
             enqueueAll(PlaylistExpander.expandPlaylist(this, track.uri,
@@ -611,8 +664,7 @@ class AudioPlayerService : Service() {
             isEmpty = playlist.isEmpty()
         }
         if (isEmpty) {
-            notifyPlaylistUpdated()
-            stopPlayback()
+            finishClearingPlaylist()
         } else if (removedCurrent) {
             loadAndPlayCurrent()
         } else {
@@ -647,8 +699,7 @@ class AudioPlayerService : Service() {
             isEmpty = playlist.isEmpty()
         }
         if (isEmpty) {
-            notifyPlaylistUpdated()
-            stopPlayback()
+            finishClearingPlaylist()
         } else if (removedCurrent) {
             loadAndPlayCurrent()
         } else {
@@ -703,22 +754,33 @@ class AudioPlayerService : Service() {
         String.CASE_INSENSITIVE_ORDER.compare(left.trim(), right.trim())
 
     /** Clear the persisted working queue and stop local or remote playback. */
-    fun clearPlaylist(): Boolean {
-        invalidateGapless()
-        val hadTracks = synchronized(playlist) {
-            val nonEmpty = playlist.isNotEmpty()
+    private fun clearPlaylist(): Int {
+        val removed = synchronized(playlist) {
+            val count = playlist.size
             playlist.clear()
             originalPlaylist.clear()
             currentIndex = -1
             hasManualPlaylistOrder = false
-            nonEmpty
+            count
         }
-        if (!hadTracks) return false
+        com.infinifolder.storage.DiagnosticLog.record("audio.playlist.clear.received", "tracks=$removed")
+        // The command is also valid when the service just started to clear its saved queue.
+        finishClearingPlaylist()
+        com.infinifolder.storage.DiagnosticLog.record("audio.playlist.clear.applied", "removed=$removed")
+        return removed
+    }
+
+    private fun finishClearingPlaylist() {
+        restoredPlaylist = false
+        restorePositionTrack = null
+        restorePositionMs = null
+        pendingCastReturn = null
+        pendingCastVideoStart = null
+        isLoading = false
         stopBackgroundMetadataScanner()
-        notifyPlaylistUpdated()
-        notifyTrackChanged(null)
         stopPlayback()
-        return true
+        notifyPlaylistUpdated(persist = false)
+        notifyTrackChanged(null)
     }
 
     /** Move a queue entry to its dropped position without restarting the active track. */
@@ -826,6 +888,7 @@ class AudioPlayerService : Service() {
         }
         synchronized(playerLock) {
             mediaPlayer?.let { player ->
+                analysisSeekRevision++
                 pendingSeek = PendingSeek(System.identityHashCode(player), positionMs, android.os.SystemClock.elapsedRealtime())
                 com.infinifolder.storage.DiagnosticLog.record("audio.seek.requested",
                     "targetMs=$positionMs durationMs=$currentDuration ${pcmAccessDescription()}")
@@ -852,8 +915,8 @@ class AudioPlayerService : Service() {
     }
 
     fun play() {
-        if (currentTrack?.mediaKind !in setOf(PlaylistMediaKind.AUDIO, PlaylistMediaKind.ANSI)) return
         if (com.infinifolder.audio.cast.CastManager.isCasting) { com.infinifolder.audio.cast.CastManager.play(); return }
+        if (currentTrack?.mediaKind !in setOf(PlaylistMediaKind.AUDIO, PlaylistMediaKind.ANSI)) return
         if (mediaPlayer == null) {
             synchronized(playlist) { if (currentIndex in playlist.indices) loadAndPlayCurrent() }
             return
@@ -899,7 +962,8 @@ class AudioPlayerService : Service() {
                 if (playlist.isEmpty()) return@runCatching
                 val wrap = repeatMode == RepeatMode.ALL || playlist.size > 1
                 val next = if (com.infinifolder.audio.cast.CastManager.isCasting)
-                    nextCastTrackIndex(playlist, currentIndex, if (wrap) RepeatMode.ALL else RepeatMode.NONE, castFailures)
+                    nextCastTrackIndex(playlist, currentIndex, if (wrap) RepeatMode.ALL else RepeatMode.NONE,
+                        castFailures, com.infinifolder.audio.cast.CastManager.supportsVideoOutput)
                 else nextReadableTrack(playlist, currentIndex, wrap)
                 if (next == null) { stopPlayback(); return@runCatching }
                 currentIndex = next
@@ -943,10 +1007,8 @@ class AudioPlayerService : Service() {
             currentPcmSource = null
             runCatching { mediaPlayer?.stop(); mediaPlayer?.release() }
             mediaPlayer = null
-            runCatching { currentStream?.close() }
-            currentStream = null
-            runCatching { currentPfd?.close() }
-            currentPfd = null
+            runCatching { currentEncodedAudio?.close() }
+            currentEncodedAudio = null
         }
         abandonAudioFocus()
         cleanupStagedFile()
@@ -1063,6 +1125,7 @@ class AudioPlayerService : Service() {
         }
         val current = currentTrack ?: return
         if (changed) {
+            trackPlaybackCounter.incrementAndGet()
             notifyTrackChanged(current)
             notifyPlaylistUpdated()
             updateNotification()
@@ -1074,14 +1137,24 @@ class AudioPlayerService : Service() {
         notifyPlaybackState(playing, false)
         updateNotification()
     }
-    fun onCastTrackComplete() = onTrackCompleted()
+    fun onCastTrackComplete() {
+        if (!com.infinifolder.audio.cast.CastManager.isCasting) return
+        val next = synchronized(playlist) { automaticCastNextIndex() }
+        if (next == null) {
+            stopPlayback()
+            notifyPlaybackComplete()
+        } else {
+            synchronized(playlist) { currentIndex = next; loadAndPlayCurrent() }
+        }
+    }
     fun onCastError(message: String) = notifyError(message)
 
     private val castFailures = mutableSetOf<CastTrackKey>()
     fun resetCastFailures() = synchronized(playlist) { castFailures.clear() }
     fun startCastMetadataScan() { startBackgroundMetadataScanner() }
 
-    private fun automaticCastNextIndex(): Int? = nextCastTrackIndex(playlist, currentIndex, repeatMode, castFailures)
+    private fun automaticCastNextIndex(): Int? = nextCastTrackIndex(playlist, currentIndex, repeatMode, castFailures,
+        com.infinifolder.audio.cast.CastManager.supportsVideoOutput)
 
     /** Receiver failures are session-specific; keep the source available for local playback. */
     fun onCastTrackFailed(track: AudioTrack) {
@@ -1089,7 +1162,8 @@ class AudioPlayerService : Service() {
             if (currentTrack?.let { sameTrack(it, track) } != true) return
             castFailures.add(castTrackKey(track))
             val next = nextCastTrackIndex(playlist, currentIndex,
-                if (repeatMode == RepeatMode.ALL) RepeatMode.ALL else RepeatMode.NONE, castFailures)
+                if (repeatMode == RepeatMode.ALL) RepeatMode.ALL else RepeatMode.NONE, castFailures,
+                com.infinifolder.audio.cast.CastManager.supportsVideoOutput)
             if (next == null) {
                 stopPlayback()
                 notifyPlaybackComplete()
@@ -1118,6 +1192,7 @@ class AudioPlayerService : Service() {
             currentIndex = index
             playlist[index]
         }
+        trackPlaybackCounter.incrementAndGet()
         notifyTrackChanged(next)
         notifyPlaylistUpdated()
         updateNotification()
@@ -1153,6 +1228,7 @@ class AudioPlayerService : Service() {
     }
 
     private fun loadResolvedTrack(track: AudioTrack, thisLoadId: Long) {
+        trackPlaybackCounter.incrementAndGet()
         synchronized(playlist) {
             if (currentIndex in playlist.indices && sameTrack(playlist[currentIndex], track)) {
                 playlist[currentIndex] = track
@@ -1172,6 +1248,8 @@ class AudioPlayerService : Service() {
         analysisSource = null
         equalizerController.release()
         notifyAudioSession(0)
+        val videoStart = pendingCastVideoStart?.takeIf { it.first == track.authoritativeUri }?.second
+        pendingCastVideoStart = null
         if (track.mediaKind != PlaylistMediaKind.AUDIO && track.mediaKind != PlaylistMediaKind.ANSI) {
             stopProgressReporting()
             synchronized(playerLock) {
@@ -1179,16 +1257,18 @@ class AudioPlayerService : Service() {
                 currentPcmSource = null
                 runCatching { mediaPlayer?.stop(); mediaPlayer?.release() }
                 mediaPlayer = null
-                runCatching { currentStream?.close() }
-                currentStream = null
-                runCatching { currentPfd?.close() }
-                currentPfd = null
+                runCatching { currentEncodedAudio?.close() }
+                currentEncodedAudio = null
             }
             cleanupStagedFile()
             abandonAudioFocus()
             isLoading = false
             notifyPlaybackState(isPlaying = false, isLoading = false)
+            val cast = com.infinifolder.audio.cast.CastManager
+            val sendVideo = track.mediaKind == PlaylistMediaKind.VIDEO && cast.canCastVideo(track)
+            if (track.mediaKind == PlaylistMediaKind.VIDEO && !sendVideo && cast.isCasting) cast.stopCasting()
             notifyTrackChanged(track)
+            if (sendVideo) cast.onTrackChanged(track, videoStart?.first ?: 0L, videoStart?.second ?: true)
             notifyProgress(0, track.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
             updateNotification()
             startBackgroundMetadataScanner(forceRestart = false)
@@ -1220,10 +1300,8 @@ class AudioPlayerService : Service() {
             currentPcmSource = null
             runCatching { mediaPlayer?.stop(); mediaPlayer?.release() }
             mediaPlayer = null
-            runCatching { currentStream?.close() }
-            currentStream = null
-            runCatching { currentPfd?.close() }
-            currentPfd = null
+            runCatching { currentEncodedAudio?.close() }
+            currentEncodedAudio = null
         }
         loadingThread = Thread {
             if (loadCounter.get() != thisLoadId) return@Thread
@@ -1233,7 +1311,8 @@ class AudioPlayerService : Service() {
             var sourceOpenFailure: Exception? = null
             val source = try {
                 AudioPlaybackInput.open(this, track.uri, track.fileName, needsLocalRange,
-                    metadataOnly = track.mediaKind == PlaylistMediaKind.ANSI)
+                    metadataOnly = track.mediaKind == PlaylistMediaKind.ANSI, sourceUri = track.authoritativeUri,
+                    streamingPlayback = track.mediaKind == PlaylistMediaKind.AUDIO)
             } catch (e: Exception) {
                 sourceOpenFailure = e
                 if (com.infinifolder.storage.DiskCache.capacityError(e) != null) cacheFailure = e to track.uri
@@ -1290,11 +1369,9 @@ class AudioPlayerService : Service() {
                     notifyPlaylistUpdated()
                 }
             }
-            var fis: java.io.FileInputStream? = null
-            var pfd: android.os.ParcelFileDescriptor? = null
             var player: MediaPlayer? = null
             var decodedOutput: File? = null
-            var pcmSource: com.infinifolder.audio.AudioWaveSource? = null
+            var preparedOutput: PlaybackOutput? = null
             try {
                 val ansiPresentation = if (track.mediaKind == PlaylistMediaKind.ANSI) {
                     AnsiPlaybackSupport.read(source.resource, track.fileName).also { presentation ->
@@ -1314,61 +1391,62 @@ class AudioPlayerService : Service() {
                 } else null
                 val p = MediaPlayer()
                 player = p
-                p.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .build()
-                )
                 val output = File.createTempFile("decoded_stream_", ".wav", cacheDir)
                 decodedOutput = output
-                val waveSource = if (ansiPresentation != null) {
-                    com.infinifolder.audio.AudioProcessing.openWaveSource(
-                        AnsiPlaybackSupport.openPcm(
-                            ansiPresentation,
-                            overlapFollowingAudio = activeAnsiOverlay?.presentation === ansiPresentation,
-                        ), output,
-                        com.infinifolder.audio.PcmOutputOptions(sampleRate = 8_000, channels = 1),
-                        cancelled = { loadCounter.get() != thisLoadId }, metadata = source.metadata
-                    )
-                } else {
-                    source.openWaveSource(output, stagedFile, cancelled = { loadCounter.get() != thisLoadId })
+                val cancelled = { loadCounter.get() != thisLoadId }
+                val canStream = ansiPresentation == null && source.canStreamEncoded && !needsLocalRange
+                var decodedAt = metadataAt
+                val playback = prepareLocalPlayer(p, source, canStream, cancelled = cancelled) {
+                    val wave = if (ansiPresentation != null) {
+                        com.infinifolder.audio.AudioProcessing.openWaveSource(
+                            AnsiPlaybackSupport.openPcm(ansiPresentation,
+                                overlapFollowingAudio = activeAnsiOverlay?.presentation === ansiPresentation),
+                            output, com.infinifolder.audio.PcmOutputOptions(sampleRate = 8_000, channels = 1),
+                            cancelled = cancelled, metadata = source.metadata
+                        )
+                    } else source.openWaveSource(output, stagedFile, cancelled = cancelled, allowFullPreparation = !canStream)
+                    decodedAt = android.os.SystemClock.elapsedRealtime()
+                    wave
+                }
+                preparedOutput = playback
+                val waveSource = playback.wave
+                if (waveSource == null) {
+                    output.delete()
+                    decodedOutput = null
                 }
                 if (stagedTempFile == null) stagedTempFile = source.file
-                val decodedAt = android.os.SystemClock.elapsedRealtime()
-                pcmSource = waveSource
-                val preparation = waveSource.preparation
-                val decodedInfo = Triple(preparation.format.sampleRate, preparation.format.channels, preparation.format.durationMs ?: 0L)
-                val playbackFile = output
-                resetPlayerForAudio(p)
-                // Only library-decoded PCM crosses this output boundary, pulled as needed.
-                p.setDataSource(com.infinifolder.audio.engine.PcmMediaDataSource(waveSource.borrowedResource().open()))
-                p.prepare()
+                val format = waveSource?.preparation?.format
+                val rate = format?.sampleRate ?: enriched.sampleRateHz ?: 0
+                val channels = format?.channels ?: enriched.channels ?: 0
+                val duration = format?.durationMs ?: p.duration.toLong().coerceAtLeast(0L)
                 com.infinifolder.storage.DiagnosticLog.record("audio.load.prepared",
                     "load=$thisLoadId sourceStageMs=${stagedAt - loadStarted} metadataMs=deferred " +
                         "pcmOpenMs=${decodedAt - metadataAt} playerPrepareMs=${android.os.SystemClock.elapsedRealtime() - decodedAt} " +
-                        "encodedAccess=${source.access} decoder=${preparation.decoder} progressive=${waveSource.progressive} cachedPcmBytes=${waveSource.metadata.attributes["cachedPcmBytes"] ?: output.length()} " +
-                        "totalPcmBytes=${waveSource.metadata.length} access=${waveSource.metadata.attributes["access"]}")
-                decodedInfo.let { (rate, channels, duration) ->
-                    formatInfo = formatInfo.copy(sampleRate = rate, channels = channels, isSampleRateRelevant = true)
-                    enriched = enriched.copy(isUnreadable = false, sampleRateHz = rate.takeIf { it > 0 }, channels = channels.takeIf { it > 0 },
-                        durationMs = if (duration > 0) duration else enriched.durationMs)
-                    com.infinifolder.audio.diagnostics.AudioPlaybackDiagnostics.currentReport?.apply {
-                        sampleRate = rate; this.channels = channels; bitsPerSample = preparation.format.bitsPerSample; isSampleRateRelevant = true
-                    }
-                    synchronized(playlist) {
-                        if (currentIndex in playlist.indices && playlist[currentIndex].uri == track.uri && loadCounter.get() == thisLoadId) {
-                            restoreReadableState(playlist, track, enriched.durationMs)
-                            restoreReadableState(originalPlaylist, track, enriched.durationMs)
-                            playlist[currentIndex] = enriched
-                            val oi = originalPlaylist.indexOfFirst { it.uri == track.uri && it.startByte == track.startByte && it.lengthBytes == track.lengthBytes }
-                            if (oi >= 0) originalPlaylist[oi] = enriched
-                            notifyTrackChanged(enriched)
-                        }
+                        "encodedAccess=${source.access} decoder=${playback.engine} progressive=${waveSource?.progressive ?: true} " +
+                        "encodedBytesRead=${playback.encoded?.bytesRead} totalEncodedBytes=${source.metadata.length} " +
+                        "cachedPcmBytes=${waveSource?.metadata?.attributes?.get("cachedPcmBytes") ?: decodedOutput?.length()} " +
+                        "totalPcmBytes=${waveSource?.metadata?.length} access=${waveSource?.metadata?.attributes?.get("access") ?: "encoded-stream"}")
+                formatInfo = formatInfo.copy(sampleRate = rate, channels = channels, isSampleRateRelevant = rate > 0)
+                enriched = enriched.copy(isUnreadable = false, sampleRateHz = rate.takeIf { it > 0 }, channels = channels.takeIf { it > 0 },
+                    durationMs = if (duration > 0) duration else enriched.durationMs)
+                com.infinifolder.audio.diagnostics.AudioPlaybackDiagnostics.currentReport?.apply {
+                    sampleRate = rate
+                    this.channels = channels
+                    if (format != null) bitsPerSample = format.bitsPerSample
+                    isSampleRateRelevant = rate > 0
+                }
+                synchronized(playlist) {
+                    if (currentIndex in playlist.indices && playlist[currentIndex].uri == track.uri && loadCounter.get() == thisLoadId) {
+                        restoreReadableState(playlist, track, enriched.durationMs)
+                        restoreReadableState(originalPlaylist, track, enriched.durationMs)
+                        playlist[currentIndex] = enriched
+                        val oi = originalPlaylist.indexOfFirst { it.uri == track.uri && it.startByte == track.startByte && it.lengthBytes == track.lengthBytes }
+                        if (oi >= 0) originalPlaylist[oi] = enriched
+                        notifyTrackChanged(enriched)
                     }
                 }
                 com.infinifolder.audio.diagnostics.AudioPlaybackDiagnostics.recordPlaybackStarted(
-                    engine = "${preparation.decoder} -> MediaPlayer(PCM)",
+                    engine = playback.engine,
                     sampleRate = formatInfo.sampleRate,
                     channels = formatInfo.channels,
                     bitrateKbps = formatInfo.bitrateKbps,
@@ -1388,23 +1466,23 @@ class AudioPlayerService : Service() {
                     if (loadCounter.get() == thisLoadId) {
                         mediaPlayer = p
                         equalizerController.attach(runCatching { p.audioSessionId }.getOrDefault(0))
-                        analysisSource = AnalysisSource(analysisSourceCounter.incrementAndGet(), playbackFile.absolutePath, waveSource.borrowedResource())
+                        analysisSource = playback.analysisResource(source)?.let {
+                            AnalysisSource(analysisSourceCounter.incrementAndGet(), decodedOutput?.absolutePath.orEmpty(), it)
+                        }
                         currentPcmSource = waveSource
-                        currentDecodedFile = playbackFile.takeIf { it != stagedFile }
-                        currentStream = fis
-                        currentPfd = pfd
+                        currentDecodedFile = decodedOutput
+                        currentEncodedAudio = playback.encoded
                         attached = true
                     }
                 }
                 if (!attached) {
-                    runCatching { pcmSource?.close() }
                     runCatching { p.release() }
-                    runCatching { fis?.close() }
-                    runCatching { pfd?.close() }
+                    playback.close()
                     runCatching { decodedOutput?.delete() }
                     return@Thread
                 }
                 decodedOutput = null // Ownership transferred to currentDecodedFile.
+                preparedOutput = null
 
                 isLoading = false
                 if (castReturn?.second != false) requestAudioFocus()
@@ -1466,10 +1544,8 @@ class AudioPlayerService : Service() {
                     startCurrentTrackMetadataEnrichment(track, thisLoadId)
                 }
             } catch (e: Exception) {
-                runCatching { pcmSource?.close() }
                 runCatching { player?.release() }
-                runCatching { fis?.close() }
-                runCatching { pfd?.close() }
+                preparedOutput?.close()
                 runCatching { decodedOutput?.delete() }
                 if (loadCounter.get() == thisLoadId) {
                     isLoading = false
@@ -1515,6 +1591,58 @@ class AudioPlayerService : Service() {
         }
     }
 
+    private class PlaybackOutput(
+        val wave: com.infinifolder.audio.AudioWaveSource? = null,
+        val encoded: com.infinifolder.audio.engine.EncodedAudioPlayback.Lease? = null,
+    ) {
+        val engine: String get() = wave?.let { "${it.preparation.decoder} -> MediaPlayer(PCM)" }
+            ?: "MediaPlayer(encoded stream)"
+
+        fun analysisResource(input: AudioPlaybackInput): io.github.gretchycat.infinistream.SourceResource? =
+            wave?.borrowedResource() ?: input.resource.takeIf {
+                io.github.gretchycat.infinistream.Capability.POSITIONAL_READ in it.metadata.capabilities
+            }
+
+        fun close() {
+            runCatching { wave?.close() }
+            runCatching { encoded?.close() }
+        }
+    }
+
+    private fun prepareLocalPlayer(player: MediaPlayer, source: AudioPlaybackInput, canStream: Boolean,
+        sessionId: Int = 0, cancelled: () -> Boolean = { false },
+        openWave: () -> com.infinifolder.audio.AudioWaveSource): PlaybackOutput {
+        var wave: com.infinifolder.audio.AudioWaveSource? = null
+        val pcmFailure = try {
+            wave = openWave()
+            resetPlayerForAudio(player, sessionId)
+            player.setDataSource(com.infinifolder.audio.engine.PcmMediaDataSource(wave.borrowedResource().open()))
+            player.prepare()
+            return PlaybackOutput(wave = wave)
+        } catch (error: Exception) {
+            runCatching { player.reset() }
+            runCatching { wave?.close() }
+            if (!canStream || error is java.io.InterruptedIOException) throw error
+            if (cancelled() || Thread.currentThread().isInterrupted)
+                throw java.io.InterruptedIOException("Audio preparation cancelled")
+            error
+        }
+        resetPlayerForAudio(player, sessionId)
+        var transport: com.infinifolder.audio.engine.EncodedAudioPlayback.Lease? = null
+        try {
+            transport = com.infinifolder.audio.engine.EncodedAudioPlayback.attach(player, source.resource)
+            player.prepare()
+            com.infinifolder.storage.DiagnosticLog.record("audio.load.encoded",
+                "access=${source.access} bytesRead=${transport.bytesRead} totalBytes=${source.metadata.length} reason=${pcmFailure.javaClass.simpleName}")
+            return PlaybackOutput(encoded = transport)
+        } catch (failure: Exception) {
+            runCatching { player.reset() }
+            runCatching { transport?.close() }
+            if (failure !== pcmFailure) failure.addSuppressed(pcmFailure)
+            throw failure
+        }
+    }
+
     private fun resetPlayerForAudio(player: MediaPlayer, sessionId: Int = 0) {
         player.reset()
         if (sessionId > 0) runCatching { player.setAudioSessionId(sessionId) }
@@ -1529,6 +1657,7 @@ class AudioPlayerService : Service() {
                 val request = pendingSeek
                 if (mediaPlayer === completed && request?.playerId == System.identityHashCode(completed)) {
                     pendingSeek = null
+                    analysisSeekRevision++
                     com.infinifolder.storage.DiagnosticLog.record("audio.seek.completed",
                         "latestTargetMs=${request.targetMs} positionMs=${runCatching { completed.currentPosition }.getOrNull()} " +
                             "elapsedMs=${android.os.SystemClock.elapsedRealtime() - request.startedMs} ${pcmAccessDescription()}")
@@ -1546,7 +1675,7 @@ class AudioPlayerService : Service() {
             val isCurrent = synchronized(playerLock) { mediaPlayer === errored }
             if (isCurrent) {
                 com.infinifolder.audio.diagnostics.AudioPlaybackDiagnostics.recordPlaybackError("MediaPlayer Error: what=$what, extra=$extra")
-                currentTrack?.let { skipUnreadable(it, loadCounter.get(), java.io.IOException("PCM playback error: $what, $extra")) }
+                currentTrack?.let { skipUnreadable(it, loadCounter.get(), java.io.IOException("MediaPlayer playback error: $what, $extra")) }
             } else {
                 val isPrepared = synchronized(playerLock) { preparedNext?.player === errored }
                 if (isPrepared) invalidateGapless()
@@ -1637,35 +1766,39 @@ class AudioPlayerService : Service() {
         var source: AudioPlaybackInput? = null
         var stagedFile: File? = null
         var decodedFile: File? = null
-        var pcmSource: com.infinifolder.audio.AudioWaveSource? = null
+        var preparedOutput: PlaybackOutput? = null
         var player: MediaPlayer? = null
         var complete = false
         try {
             val track = resolveTrackAccess(requestedTrack)
             val needsLocalRange = track.startByte > 0 || track.lengthBytes > 0 || track.decoderExtension != null
-            source = AudioPlaybackInput.open(this, track.uri, track.fileName, needsLocalRange)
+            source = AudioPlaybackInput.open(this, track.uri, track.fileName, needsLocalRange,
+                sourceUri = track.authoritativeUri, streamingPlayback = true)
             if (Thread.currentThread().isInterrupted) return null
             stagedFile = if (track.startByte > 0 || track.lengthBytes > 0 || track.decoderExtension != null)
                 sliceTrackFile(source.file ?: throw java.io.IOException("CUE source needs a file"), track.startByte, track.lengthBytes, track.decoderExtension) else source.file
             val file = stagedFile
             val p = MediaPlayer()
             player = p
-            decodedFile = File.createTempFile("gapless_decoded_", ".wav", cacheDir)
-            val waveSource = source.openWaveSource(decodedFile!!, file, reportDiagnostics = false)
-            pcmSource = waveSource
-            val preparation = waveSource.preparation
-            if (Thread.currentThread().isInterrupted) return null
-            val decodedMetadata = Triple(preparation.format.sampleRate, preparation.format.channels, preparation.format.durationMs ?: 0L)
-            resetPlayerForAudio(p, sessionId)
-            p.setDataSource(com.infinifolder.audio.engine.PcmMediaDataSource(waveSource.borrowedResource().open()))
-            p.prepare()
-            installPlayerListeners(p)
-            val preparedTrack = decodedMetadata.let { (rate, channels, duration) ->
-                track.copy(isUnreadable = false, sampleRateHz = rate.takeIf { it > 0 } ?: track.sampleRateHz,
-                    channels = channels.takeIf { it > 0 } ?: track.channels,
-                    durationMs = duration.takeIf { it > 0 } ?: track.durationMs)
+            val scratch = File.createTempFile("gapless_decoded_", ".wav", cacheDir)
+            decodedFile = scratch
+            val input = source
+            val playback = prepareLocalPlayer(p, input, input.canStreamEncoded && !needsLocalRange, sessionId) {
+                input.openWaveSource(scratch, file, reportDiagnostics = false,
+                    allowFullPreparation = !input.canStreamEncoded)
             }
-            val result = GaplessPrepared(preparedTrack, p, source, file, decodedFile!!, decodedFile, preparation.decoder, waveSource)
+            preparedOutput = playback
+            val format = playback.wave?.preparation?.format
+            if (format == null) {
+                scratch.delete()
+                decodedFile = null
+            }
+            if (Thread.currentThread().isInterrupted) return null
+            installPlayerListeners(p)
+            val preparedTrack = track.copy(isUnreadable = false, sampleRateHz = format?.sampleRate ?: track.sampleRateHz,
+                channels = format?.channels ?: track.channels,
+                durationMs = format?.durationMs ?: p.duration.toLong().takeIf { it > 0 } ?: track.durationMs)
+            val result = GaplessPrepared(preparedTrack, p, input, file, decodedFile, playback)
             complete = true
             return result
         } catch (error: Exception) {
@@ -1673,8 +1806,8 @@ class AudioPlayerService : Service() {
             return null
         } finally {
             if (!complete) {
-                runCatching { pcmSource?.close() }
                 runCatching { player?.release() }
+                preparedOutput?.close()
                 runCatching { decodedFile?.delete() }
                 if (stagedFile != null && stagedFile != source?.file) runCatching { stagedFile?.delete() }
                 runCatching { source?.close() }
@@ -1698,15 +1831,13 @@ class AudioPlayerService : Service() {
                 gaplessGeneration++
                 runCatching { currentPcmSource?.close() }
                 runCatching { finished.release() }
-                runCatching { currentStream?.close() }
-                runCatching { currentPfd?.close() }
-                currentPfd = null
+                runCatching { currentEncodedAudio?.close() }
                 cleanupStagedFile()
                 stagedSource = next.source
                 stagedTempFile = next.stagedFile
                 currentDecodedFile = next.decodedFile
-                currentStream = null
-                currentPcmSource = next.pcmSource
+                currentEncodedAudio = next.output.encoded
+                currentPcmSource = next.output.wave
                 mediaPlayer = next.player
                 currentIndex = nextIndex
                 val duration = runCatching { next.player.duration.toLong() }.getOrDefault(0L)
@@ -1719,7 +1850,9 @@ class AudioPlayerService : Service() {
                 track = playlist[currentIndex]
                 restoreReadableState(playlist, track, track.durationMs)
                 restoreReadableState(originalPlaylist, track, track.durationMs)
-                analysisSource = AnalysisSource(analysisSourceCounter.incrementAndGet(), next.playbackFile.absolutePath, next.pcmSource.borrowedResource())
+                analysisSource = next.output.analysisResource(next.source)?.let {
+                    AnalysisSource(analysisSourceCounter.incrementAndGet(), next.decodedFile?.absolutePath.orEmpty(), it)
+                }
             }
         }
         com.infinifolder.audio.diagnostics.AudioPlaybackDiagnostics.startTrack(
@@ -1727,11 +1860,11 @@ class AudioPlayerService : Service() {
             mimeType = com.infinifolder.mime.MimeRegistry.guess(track.fileName) ?: "audio/*"
         ).apply {
             sampleRate = track.sampleRateHz ?: 0; channels = track.channels ?: 0
-            bitsPerSample = next.pcmSource.preparation.format.bitsPerSample
+            next.output.wave?.let { bitsPerSample = it.preparation.format.bitsPerSample }
             bitrateKbps = track.bitrateKbps ?: 0; isBitrateRelevant = track.isBitrateRelevant
         }
         com.infinifolder.audio.diagnostics.AudioPlaybackDiagnostics.recordPlaybackStarted(
-            engine = "${next.decodeEngine} -> MediaPlayer(PCM)",
+            engine = next.output.engine,
             sampleRate = track.sampleRateHz ?: 0, channels = track.channels ?: 0,
             bitrateKbps = track.bitrateKbps ?: 0, isBitrateRelevant = track.isBitrateRelevant
         )
@@ -1739,6 +1872,7 @@ class AudioPlayerService : Service() {
             id = "playback_audio", label = "Audio: ${track.title}",
             totalBytes = track.durationMs.takeIf { it > 0 }, currentItem = track.artist ?: track.album ?: "Infinifolder Media"
         )
+        trackPlaybackCounter.incrementAndGet()
         notifyTrackChanged(track)
         notifyPlaylistUpdated()
         notifyAudioSession(audioSessionId)
@@ -1764,7 +1898,14 @@ class AudioPlayerService : Service() {
         when (repeatMode) {
             RepeatMode.ONE -> {
                 if (currentTrack?.mediaKind == PlaylistMediaKind.ANSI) loadAndPlayCurrent()
-                else { seekTo(0); play() }
+                else {
+                    seekTo(0)
+                    currentTrack?.takeIf { it.mediaKind == PlaylistMediaKind.AUDIO }?.let {
+                        trackPlaybackCounter.incrementAndGet()
+                        notifyTrackChanged(it)
+                    }
+                    play()
+                }
             }
             RepeatMode.ALL -> playNext()
             RepeatMode.NONE -> {
@@ -2245,9 +2386,9 @@ class AudioPlayerService : Service() {
         }
     }
 
-    private fun notifyPlaylistUpdated() {
+    private fun notifyPlaylistUpdated(persist: Boolean = true) {
         val copy = synchronized(playlist) { ArrayList(playlist) }
-        persistPlaylistState()
+        if (persist) persistPlaylistState()
         val copyListeners = synchronized(listeners) { ArrayList(listeners) }
         copyListeners.forEach { runCatching { it.onPlaylistUpdated(copy) } }
     }

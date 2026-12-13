@@ -21,9 +21,12 @@ internal data class CastTrackKey(val uri: String, val start: Long, val length: L
 internal fun castTrackKey(track: AudioTrack) = CastTrackKey(track.uri.toString(), track.startByte, track.lengthBytes)
 
 internal fun nextCastTrackIndex(tracks: List<AudioTrack>, current: Int, repeat: RepeatMode,
-    failures: Set<CastTrackKey> = emptySet()): Int? {
+    failures: Set<CastTrackKey> = emptySet(), allowVideo: Boolean = false): Int? {
     val eligible = tracks.map {
-        if (castTrackKey(it) in failures || it.mediaKind != PlaylistMediaKind.AUDIO) it.copy(isUnreadable = true) else it
+        val video = allowVideo && it.mediaKind == PlaylistMediaKind.VIDEO &&
+            com.infinifolder.audio.cast.AudioTranscoder.videoMimeType(it) != null
+        if (castTrackKey(it) in failures || (it.mediaKind != PlaylistMediaKind.AUDIO && !video))
+            it.copy(isUnreadable = true) else it
     }
     return when (repeat) {
         RepeatMode.ONE -> current.takeIf { it in eligible.indices && !eligible[it].isUnreadable }
