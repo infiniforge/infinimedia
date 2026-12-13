@@ -2,6 +2,7 @@ package com.infinifolder.audio.cast
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -13,6 +14,53 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 
 class CastPlaybackContinuityTest {
+    @Test fun oldReceiverStatusCannotEndAnAcceptedLoadBeforeTheCurrentItemAppears() {
+        assertEquals(CastStatusTarget.WAIT, castStatusTarget("current", "old", "next", "old", false))
+        assertEquals(CastStatusTarget.WAIT, castStatusTarget("current", "old", "next", null, false))
+        assertEquals(CastStatusTarget.CURRENT, castStatusTarget("current", "old", "next", "current", false))
+        assertEquals(CastStatusTarget.CURRENT, castStatusTarget("current", "old", "next", null, true))
+    }
+
+    @Test fun queuedAdvanceAndAnotherSendersPlaybackAreDistinct() {
+        assertEquals(CastStatusTarget.QUEUED, castStatusTarget("current", "old", "next", "next", true))
+        assertEquals(CastStatusTarget.REPLACED, castStatusTarget("current", "old", "next", "foreign", true))
+    }
+
+    @Test fun sustainedSlowSegmentsReduceVisualizationCadenceBeforeFallingBack() {
+        val pacing = CastSegmentPacing()
+        pacing.record(2_210)
+        assertEquals(10, pacing.framesPerSecond)
+        pacing.record(2_166)
+        assertEquals(5, pacing.framesPerSecond)
+        assertFalse(pacing.needsAudioFallback)
+
+        pacing.record(2_130)
+        pacing.record(1_907)
+        assertFalse(pacing.needsAudioFallback)
+        pacing.record(1_954)
+        assertTrue(pacing.needsAudioFallback)
+    }
+
+    @Test fun fastSegmentsResetTheOverloadStreakAndAllowPrewarming() {
+        val pacing = CastSegmentPacing()
+        pacing.record(2_210)
+        pacing.record(1_100)
+        assertTrue(pacing.canSpareEncoderTime)
+        pacing.record(2_130)
+        assertEquals(10, pacing.framesPerSecond)
+        assertFalse(pacing.canSpareEncoderTime)
+        assertFalse(pacing.needsAudioFallback)
+    }
+
+    @Test fun precachedPrefixServesRangesAndStopsAtItsBoundary() {
+        val prefix = byteArrayOf(10, 20, 30, 40)
+        val buffer = ByteArray(4)
+        assertEquals(2, copyCastPrefix(prefix, 2, buffer, 4))
+        assertArrayEquals(byteArrayOf(30, 40, 0, 0), buffer)
+        assertEquals(0, copyCastPrefix(prefix, 4, buffer, 4))
+        assertEquals(0, copyCastPrefix(null, 0, buffer, 4))
+    }
+
     @Test fun videoReadsAheadWhileTheReceiverIsStillWritingTheFirstBytes() {
         val nextRead = CountDownLatch(1)
         val bytes = ByteArray(384 * 1024) { (it % 251).toByte() }

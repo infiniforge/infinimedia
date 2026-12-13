@@ -99,20 +99,23 @@ and [architecture](docs/architecture.md).
 
 ## Cast to a screen
 
-Choose **Google Cast** in the player or **Cast** in the standalone video
-viewer. Receivers with video output play the selected audio visualization
-and song together as a 512×288, 20 fps HLS stream. The phone renders the active
-FX chain and encodes short H.264/AAC segments, preparing up to two ahead of the
-receiver's request. Receiver buffering
-can delay edits made while a song is playing. Screen receivers play
-compatible MP4 and WebM videos with the original audio. Cast codec support
-varies by receiver. While video is active on the receiver, the phone shows a
-TV icon in its visual pane and pauses local FX rendering. Speaker-only
-receivers use the audio stream.
+Choose **Cast** in the player or standalone video viewer. Android opens its
+output switcher when available, with the Cast SDK's route chooser and controller
+as the fallback. Use the Android volume buttons or the route controller for
+receiver volume. Disconnect stops the receiver and leaves the handset paused
+at the last reported position.
 
-If visualization encoding or loading fails, the player reports it and retries
-with audio. The sender must remain reachable over the local network. Android
-encoder behavior and end-to-end receiver playback require device testing.
+Screen receivers play compatible MP4 and WebM video with its original audio, or
+the player's FX visualization as a 384×216 HLS stream at 10 fps, dropping to 5 fps under load. The handset shows
+a TV indicator during remote video. InfiniMedia prepares upcoming receiver queue
+items and keeps up to four upcoming visualization segments ready per stream.
+Audio-only receivers can play compatible adjacent songs in one continuous PCM
+stream. Other audio and video use the receiver queue with preloading. Joins
+between separate queue items depend on the receiver and codec.
+
+If a visualization fails, InfiniMedia tries the audio stream. The phone must
+remain reachable over the local network. See the
+[Cast playback architecture and receiver checks](docs/architecture.md#cast-playback).
 
 ## Storage identities and playlists
 

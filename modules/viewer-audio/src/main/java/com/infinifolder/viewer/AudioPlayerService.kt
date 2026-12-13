@@ -17,6 +17,7 @@ import android.media.MediaMetadata
 import com.infinifolder.audio.AudioMetadataSource
 import com.infinifolder.audio.AudioProcessing
 import com.infinifolder.audio.AudioTags
+import com.infinifolder.viewer.audio.R
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.media.session.MediaSession
@@ -911,6 +912,8 @@ class AudioPlayerService : Service() {
     }
 
     fun togglePlayPause() {
+        val cast = com.infinifolder.audio.cast.CastManager
+        if (cast.isCasting) { cast.togglePlayPause(); return }
         if (isPlaying) pause() else play()
     }
 
@@ -955,7 +958,9 @@ class AudioPlayerService : Service() {
         updateNotification()
     }
 
-    fun playNext() {
+    fun playNext() = playNext(usePreparedCastItem = true)
+
+    private fun playNext(usePreparedCastItem: Boolean) {
         android.util.Log.d("AudioPlayerService", "playNext called, index=$currentIndex size=${playlist.size} repeat=$repeatMode")
         runCatching {
             synchronized(playlist) {
@@ -966,6 +971,9 @@ class AudioPlayerService : Service() {
                         castFailures, com.infinifolder.audio.cast.CastManager.supportsVideoOutput)
                 else nextReadableTrack(playlist, currentIndex, wrap)
                 if (next == null) { stopPlayback(); return@runCatching }
+                if (usePreparedCastItem && com.infinifolder.audio.cast.CastManager.skipToPrepared(playlist[next], next) {
+                        playNext(usePreparedCastItem = false)
+                    }) return@runCatching
                 currentIndex = next
                 loadAndPlayCurrent()
             }
@@ -1030,19 +1038,12 @@ class AudioPlayerService : Service() {
     }
 
     private var pendingCastReturn: Pair<Long, Boolean>? = null
-    private var preferredOutputId: Int? = null
-
-    fun setOutputDevice(device: android.media.AudioDeviceInfo?): Boolean {
-        val accepted = synchronized(playerLock) {
-            val ok = mediaPlayer?.setPreferredDevice(device) ?: true
-            if (ok) runCatching { preparedNext?.player?.setPreferredDevice(device) }
-            ok
+    fun pauseLocalForCast(cancelLoad: Boolean = false) {
+        if (cancelLoad) {
+            loadCounter.incrementAndGet()
+            loadingThread?.interrupt()
+            loadingThread = null
         }
-        if (accepted) preferredOutputId = device?.id
-        return accepted
-    }
-
-    fun pauseLocalForCast() {
         invalidateGapless()
         synchronized(playerLock) { runCatching { mediaPlayer?.pause() } }
         stopProgressReporting()
@@ -1065,16 +1066,17 @@ class AudioPlayerService : Service() {
     }
 
     /** Snapshot playlist positions and playback order for the continuous Cast PCM timeline. */
-    internal fun continuousCastSelections(): List<CastPlaylistSelection> = synchronized(playlist) {
-        if (currentIndex !in playlist.indices) return@synchronized emptyList()
+    internal fun continuousCastSelections(start: Int = currentIndex): List<CastPlaylistSelection> = synchronized(playlist) {
+        if (start !in playlist.indices) return@synchronized emptyList()
         val indices = when (repeatMode) {
-            RepeatMode.ONE -> listOf(currentIndex)
-            RepeatMode.ALL -> (currentIndex until playlist.size).toList() + (0 until currentIndex).toList()
-            RepeatMode.NONE -> (currentIndex until playlist.size).toList()
+            RepeatMode.ONE -> sequenceOf(start)
+            RepeatMode.ALL -> (start until playlist.size).asSequence() + (0 until start).asSequence()
+            RepeatMode.NONE -> (start until playlist.size).asSequence()
         }
         indices.map { CastPlaylistSelection(it, playlist[it]) }
             .filter { it.track.mediaKind == PlaylistMediaKind.AUDIO }
             .filter { !it.track.isUnreadable && castTrackKey(it.track) !in castFailures }
+            .take(4).toList()
     }
 
     /** Keep Cast-only decode failures in this session and align the UI to the first decodable item. */
@@ -1133,9 +1135,12 @@ class AudioPlayerService : Service() {
         notifyProgress(positionMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
             durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
     }
-    fun onCastStateUpdate(playing: Boolean) {
-        notifyPlaybackState(playing, false)
-        updateNotification()
+    fun onCastStateUpdate(playing: Boolean, buffering: Boolean) {
+        isLoading = buffering
+        notifyPlaybackState(playing, buffering)
+        if (com.infinifolder.audio.cast.CastManager.isCasting) {
+            runCatching { ensureForegroundService() }
+        } else updateNotification()
     }
     fun onCastTrackComplete() {
         if (!com.infinifolder.audio.cast.CastManager.isCasting) return
@@ -1174,9 +1179,14 @@ class AudioPlayerService : Service() {
         }
     }
 
-    fun nextCastTrack(): AudioTrack? = synchronized(playlist) {
-        automaticCastNextIndex()?.let { playlist[it] }
+    internal fun nextCastSelection(after: Int = currentIndex): CastPlaylistSelection? = synchronized(playlist) {
+        nextCastTrackIndex(playlist, after, repeatMode, castFailures,
+            com.infinifolder.audio.cast.CastManager.supportsVideoOutput)?.let {
+                CastPlaylistSelection(it, playlist[it])
+            }
     }
+
+    fun nextCastTrack(): AudioTrack? = nextCastSelection()?.track
 
     /** Prioritize tracks currently visible in the playlist; the scan still covers all others. */
     fun prioritizeMetadataTracks(tracks: List<AudioTrack>) = synchronized(metadataScannerLock) {
@@ -1185,7 +1195,7 @@ class AudioPlayerService : Service() {
     }
 
     /** The receiver has advanced to its queued item; don't send another load. */
-    fun onCastAdvanced(track: AudioTrack): Boolean {
+    fun onCastAdvanced(track: AudioTrack, beforeTrackNotification: () -> Unit): Boolean {
         val next = synchronized(playlist) {
             val index = automaticCastNextIndex() ?: return false
             if (!sameTrack(playlist[index], track)) return false
@@ -1193,6 +1203,7 @@ class AudioPlayerService : Service() {
             playlist[index]
         }
         trackPlaybackCounter.incrementAndGet()
+        beforeTrackNotification()
         notifyTrackChanged(next)
         notifyPlaylistUpdated()
         updateNotification()
@@ -1266,7 +1277,7 @@ class AudioPlayerService : Service() {
             notifyPlaybackState(isPlaying = false, isLoading = false)
             val cast = com.infinifolder.audio.cast.CastManager
             val sendVideo = track.mediaKind == PlaylistMediaKind.VIDEO && cast.canCastVideo(track)
-            if (track.mediaKind == PlaylistMediaKind.VIDEO && !sendVideo && cast.isCasting) cast.stopCasting()
+            if (!sendVideo && cast.isCasting) cast.stopCasting()
             notifyTrackChanged(track)
             if (sendVideo) cast.onTrackChanged(track, videoStart?.first ?: 0L, videoStart?.second ?: true)
             notifyProgress(0, track.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
@@ -1276,6 +1287,8 @@ class AudioPlayerService : Service() {
         }
         if (com.infinifolder.audio.cast.CastManager.isCasting || com.infinifolder.audio.cast.CastManager.hasConnectedSession) {
             if (track.mediaKind == PlaylistMediaKind.ANSI) {
+                if (com.infinifolder.audio.cast.CastManager.isCasting)
+                    com.infinifolder.audio.cast.CastManager.stopCasting()
                 isLoading = false
                 notifyTrackChanged(track)
                 notifyPlaybackState(isPlaying = false, isLoading = false)
@@ -1488,10 +1501,6 @@ class AudioPlayerService : Service() {
                 if (castReturn?.second != false) requestAudioFocus()
                 var started = false
                 synchronized(playerLock) {
-                    preferredOutputId?.let { id ->
-                        val device = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id == id }
-                        if (device != null) mediaPlayer?.setPreferredDevice(device)
-                    }
                     val seekPosition = castReturn?.first?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt()
                         ?: resumePosition?.takeIf { it > 0 }
                     seekPosition?.let { mediaPlayer?.seekTo(it) }
@@ -1742,10 +1751,6 @@ class AudioPlayerService : Service() {
                                     val left = volume * (if (balance > 0f) 1f - balance else 1f)
                                     val right = volume * (if (balance < 0f) 1f + balance else 1f)
                                     next.player.setVolume(left, right)
-                                    preferredOutputId?.let { id ->
-                                        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                                            .firstOrNull { it.id == id }?.let { next.player.setPreferredDevice(it) }
-                                    }
                                     owner.setNextMediaPlayer(next.player)
                                     preparedNext = next
                                     installed = true
@@ -2152,6 +2157,16 @@ class AudioPlayerService : Service() {
             Intent(this, AudioPlayerService::class.java).apply { this.action = action },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        if (com.infinifolder.audio.cast.CastManager.isCasting) {
+            // Keep the LAN sender service alive. The Cast SDK publishes receiver media controls.
+            return NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_cast_tv)
+                .setContentTitle(track?.title ?: "InfiniMedia")
+                .setContentText("Casting to ${com.infinifolder.audio.cast.CastManager.deviceName ?: "receiver"}")
+                .setContentIntent(pOpen)
+                .setOngoing(true)
+                .build()
+        }
         val playPause = if (isPlaying) {
             NotificationCompat.Action.Builder(android.R.drawable.ic_media_pause, "Pause", actionIntent(ACTION_TOGGLE, 1)).build()
         } else {
@@ -2342,6 +2357,9 @@ class AudioPlayerService : Service() {
     private fun updateMediaSession(track: AudioTrack?, isPlaying: Boolean) {
         val session = mediaSession ?: return
         try {
+            val casting = com.infinifolder.audio.cast.CastManager.isCasting
+            session.isActive = !casting
+            if (casting) return
             val state = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
             val actions = PlaybackState.ACTION_PLAY or
                     PlaybackState.ACTION_PAUSE or
@@ -2353,7 +2371,7 @@ class AudioPlayerService : Service() {
 
             val stateBuilder = PlaybackState.Builder()
                 .setActions(actions)
-                .setState(state, currentPosition.toLong(), playbackSpeed)
+                .setState(state, currentPosition.toLong(), if (isPlaying) playbackSpeed else 0f)
             session.setPlaybackState(stateBuilder.build())
 
             if (track != null) {

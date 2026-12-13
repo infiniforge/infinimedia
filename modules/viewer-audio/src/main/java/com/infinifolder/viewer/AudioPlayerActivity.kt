@@ -14,7 +14,6 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.TransitionDrawable
-import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -115,19 +114,6 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             dockedPlaylistLoadingMessage.text = "${playlistUiLoadStage}\n${elapsed}s"
             playlistUiLoadHandler.postDelayed(this, 1000L)
         }
-    }
-
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (CastManager.hasConnectedSession &&
-            (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)) {
-            if (event.action == android.view.KeyEvent.ACTION_DOWN) {
-                CastManager.adjustVolume(if (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) 1 else -1)
-            }
-            // Keep these keys from changing the handset volume while controlling a receiver.
-            return true
-        }
-        return super.dispatchKeyEvent(event)
     }
 
     private lateinit var audioManager: AudioManager
@@ -268,6 +254,19 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
             pendingLocalVideoPlayback = null
             if (visualVideoInput != null) playback?.pause()
             return state
+        }
+
+        override fun chooseNextVisualization(): FxPipelineSnapshot? {
+            if (!fxPresetStore.randomizePerTrack() || fxPipelineDialog?.isShowing == true) return null
+            val next = FxEffectPipeline().apply { restore(fxPipeline.snapshot()) }
+            return if (next.restoreRandomPreset(fxPresetStore.load() + FxEffectPipeline.builtInPresets()))
+                next.snapshot() else null
+        }
+
+        override fun applyQueuedVisualization(snapshot: FxPipelineSnapshot) {
+            fxPipeline.restore(snapshot)
+            AudioPlayerService.currentService?.let { lastFxPresetPlayback = it to it.trackPlaybackRevision }
+            CastManager.updateVisualization(snapshot)
         }
 
         override fun resumeFromCast(positionMs: Long, playing: Boolean) {
@@ -2226,7 +2225,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 AudioPlayerService.currentService?.seekTo(positionMs)
             }
             override fun onVolumeChanged(volume: Float) {
-                AudioPlayerService.currentService?.volume = volume
+                if (!CastManager.isCasting) AudioPlayerService.currentService?.volume = volume
             }
             override fun onBalanceChanged(balance: Float) {
                 AudioPlayerService.currentService?.balance = balance
@@ -3623,8 +3622,9 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     }
 
     private fun updatePlayPauseButton(isPlaying: Boolean) {
+        val showPause = if (CastManager.isCasting && CastManager.isBuffering) CastManager.isPlayRequested else isPlaying
         val displayedPlaying = if (!CastManager.isCasting && AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO)
-            visualVideoPlaying else isPlaying
+            visualVideoPlaying else showPause
         fullscreenPlayPauseControl?.let { control ->
             control.text = if (displayedPlaying) "⏸" else "▶"
             control.contentDescription = if (displayedPlaying) "Pause" else "Play"
@@ -4111,7 +4111,7 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                     loadPlaylistVideo(track, generation, handoff?.first ?: 0L, handoff?.second ?: true)
                 }
                 if (handoff != null && !remoteVideo) {
-                    startActivity(Intent(this, CastRouteActivity::class.java))
+                    CastRouteActivity.show(this)
                 }
             }
             PlaylistMediaKind.AUDIO -> {
@@ -4496,6 +4496,10 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     }
 
     private fun showSpeedPicker() {
+        if (CastManager.isCasting) {
+            Toast.makeText(this, "Playback speed applies to playback on this device", Toast.LENGTH_SHORT).show()
+            return
+        }
         val speeds = arrayOf("0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x")
         val values = floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
         ThemeManager.createDialogBuilder(this)
@@ -4504,44 +4508,6 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
                 AudioPlayerService.currentService?.setSpeed(values[which])
                 updateControlsAppearance()
             }
-            .show()
-    }
-
-    private fun showOutputRoutingDialog() {
-        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { device ->
-            when (device.type) {
-                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_USB_DEVICE,
-                AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET,
-                AudioDeviceInfo.TYPE_BLE_SPEAKER -> true
-                else -> false
-            }
-        }
-        val names = listOf("System default") + devices.map { device ->
-            val name = device.productName?.toString()?.trim().orEmpty()
-            when (device.type) {
-                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Speaker"
-                else -> name.ifEmpty { "Audio device" }
-            }
-        }
-        ThemeManager.createDialogBuilder(this)
-            .setTitle("Audio output")
-            .setItems(names.toTypedArray()) { _, which ->
-                val player = AudioPlayerService.currentService
-                if (player == null) {
-                    Toast.makeText(this, "Start playback to choose an output", Toast.LENGTH_SHORT).show()
-                } else if (player.setOutputDevice(if (which == 0) null else devices[which - 1])) {
-                    if (CastManager.isCasting) CastManager.disconnect()
-                } else {
-                    Toast.makeText(this, "Could not select this audio output", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNeutralButton("Bluetooth settings") { _, _ ->
-                try { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
-                catch (_: Exception) { Toast.makeText(this, "Bluetooth settings unavailable", Toast.LENGTH_SHORT).show() }
-            }
-            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -5221,23 +5187,9 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
         }
     }
 
-    private fun launchAudioOutput() = showOutputRoutingDialog()
+    private fun launchAudioOutput() = CastRouteActivity.show(this)
 
-    private fun showCastDialog() {
-        val items = mutableListOf("Google Cast", "Bluetooth and audio output")
-        if (CastManager.isCasting) items.add("Disconnect from ${CastManager.deviceName ?: "Cast"}")
-        ThemeManager.createDialogBuilder(this)
-            .setTitle("Cast and audio output")
-            .setItems(items.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> startActivity(Intent(this, CastRouteActivity::class.java))
-                    1 -> showOutputRoutingDialog()
-                    2 -> CastManager.disconnect()
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
+    private fun showCastDialog() = CastRouteActivity.show(this)
 
     private fun updateCastVisualPane() {
         if (!::castTvIndicator.isInitialized) return
@@ -5260,6 +5212,8 @@ class AudioPlayerActivity : ViewerActivity(), AudioPlayerListener, ThemeChangeLi
     override fun onCastStateChanged(isCasting: Boolean, device: String?) {
         runOnUiThread {
             updateCastButtonState()
+            if (::volumeBar.isInitialized) volumeBar.isEnabled = !isCasting
+            if (::winampMainWindowView.isInitialized) winampMainWindowView.localOutputControlsEnabled = !isCasting
             updateCastVisualPane()
             if (CastManager.isCastingVideo && AudioPlayerService.currentService?.currentTrack?.mediaKind == PlaylistMediaKind.VIDEO) {
                 visualVideoPlayback?.view?.visibility = View.GONE

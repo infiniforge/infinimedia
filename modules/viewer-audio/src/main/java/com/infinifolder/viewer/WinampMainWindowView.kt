@@ -108,6 +108,17 @@ class WinampMainWindowView @JvmOverloads constructor(
             field = value
             invalidate()
         }
+    var localOutputControlsEnabled = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) {
+                isDraggingVolume = false
+                isDraggingBalance = false
+            }
+            accessibility.invalidateRoot()
+            invalidate()
+        }
     var volume: Float = 1.0f
         set(value) {
             field = value.coerceIn(0f, 1f)
@@ -236,6 +247,10 @@ class WinampMainWindowView @JvmOverloads constructor(
             }
             node.setBoundsInParent(android.graphics.Rect(bounds.left * width / NATIVE_WIDTH, bounds.top * height / NATIVE_HEIGHT,
                 bounds.right * width / NATIVE_WIDTH, bounds.bottom * height / NATIVE_HEIGHT))
+            if (!localOutputControlsEnabled && (control == Control.VOLUME || control == Control.BALANCE)) {
+                node.isEnabled = false
+                return
+            }
             if (control == Control.SEEK || control == Control.VOLUME || control == Control.BALANCE) {
                 node.className = "android.widget.SeekBar"
                 node.addAction(androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD)
@@ -248,6 +263,7 @@ class WinampMainWindowView @JvmOverloads constructor(
         }
         override fun onPerformActionForVirtualView(id: Int, action: Int, args: android.os.Bundle?): Boolean {
             val control = accessibleControls.getOrNull(id)?.first ?: return false
+            if (!localOutputControlsEnabled && (control == Control.VOLUME || control == Control.BALANCE)) return false
             if (action == androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_CLICK) {
                 performControlAction(control); return true
             }
@@ -839,11 +855,11 @@ class WinampMainWindowView @JvmOverloads constructor(
                         isSeeking = true
                         updateSeekPosition(nx)
                     }
-                    Control.VOLUME -> {
+                    Control.VOLUME -> if (localOutputControlsEnabled) {
                         isDraggingVolume = true
                         updateVolume(nx)
                     }
-                    Control.BALANCE -> {
+                    Control.BALANCE -> if (localOutputControlsEnabled) {
                         isDraggingBalance = true
                         updateBalance(nx)
                     }

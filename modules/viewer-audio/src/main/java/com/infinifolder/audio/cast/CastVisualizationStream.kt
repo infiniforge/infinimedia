@@ -20,17 +20,44 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
+/** Adjust the number of rendered frames while keeping the AAC and HLS timelines fixed. */
+internal class CastSegmentPacing {
+    var framesPerSecond = 10
+        private set
+    var canSpareEncoderTime = false
+        private set
+    var needsAudioFallback = false
+        private set
+    private var slowSegments = 0
+
+    fun record(encodingMs: Long) {
+        canSpareEncoderTime = encodingMs <= 1_200L
+        val deadline = if (framesPerSecond == 10) 1_480L else 1_600L
+        slowSegments = if (encodingMs >= deadline) slowSegments + 1 else 0
+        if (framesPerSecond == 10 && slowSegments >= 2) {
+            framesPerSecond = 5
+            slowSegments = 0
+        } else if (framesPerSecond == 5 && slowSegments >= 3) {
+            needsAudioFallback = true
+        }
+    }
+}
+
 /** A seekable, on-demand video rendition of one track. Only a few requested segments are kept. */
 internal class CastVisualizationStream private constructor(
     private val pcm: AudioTranscoder.PreparedContinuousAudio,
     private val track: AudioTrack,
-    private val selection: () -> FxPipelineSnapshot,
+    @Volatile private var selection: () -> FxPipelineSnapshot,
+    initiallyQueued: Boolean,
 ) : Closeable {
     private val frames = pcm.timeline.single().frameCount
     private val segmentCount = ((frames + SEGMENT_FRAMES - 1) / SEGMENT_FRAMES).toInt()
     private val lock = Any()
-    private val cached = LinkedHashMap<Int, ByteArray>(6, .75f, true)
+    private val cached = LinkedHashMap<Int, ByteArray>(10, .75f, true)
     private val pending = mutableMapOf<Int, FutureTask<ByteArray>>()
+    private val pacing = CastSegmentPacing()
+    // During preloading the current song has priority over speculative graphics.
+    private var readAheadLimit = if (initiallyQueued) 1 else READ_AHEAD_SEGMENTS
     private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(8),
         { work -> Thread(work, "CastVisualization").apply { isDaemon = true } })
     @Volatile private var closed = false
@@ -41,10 +68,26 @@ internal class CastVisualizationStream private constructor(
     val durationMs: Long get() = pcm.durationMs
     val analysisResource get() = pcm.resource
 
-    fun warm(positionMs: Long) {
-        val index = (positionMs.coerceAtLeast(0) * 48 / SEGMENT_FRAMES).coerceAtMost((segmentCount - 1).toLong()).toInt()
-        checkNotNull(segment(index))
+    val needsAudioFallback: Boolean get() = synchronized(lock) { pacing.needsAudioFallback }
+
+    fun activate(next: () -> FxPipelineSnapshot) {
+        selection = next
+        synchronized(lock) {
+            readAheadLimit = READ_AHEAD_SEGMENTS
+            readAheadLocked()
+        }
     }
+
+    fun canWarmNext(positionMs: Long): Boolean = synchronized(lock) {
+        val index = indexAt(positionMs)
+        pacing.canSpareEncoderTime && (index + 1..minOf(index + 3, segmentCount - 1)).all { it in cached }
+    }
+
+    private fun indexAt(positionMs: Long): Int =
+        (positionMs.coerceIn(0L, durationMs) * 48 / SEGMENT_FRAMES)
+            .coerceAtMost((segmentCount - 1).toLong()).toInt()
+
+    fun warm(positionMs: Long) { checkNotNull(segment(indexAt(positionMs))) }
 
     fun playlist(): ByteArray = buildString {
         append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:VOD\n")
@@ -77,16 +120,18 @@ internal class CastVisualizationStream private constructor(
             var completed = false
             try {
                 val started = android.os.SystemClock.elapsedRealtime()
-                val bytes = encode(index)
+                val fps = synchronized(lock) { pacing.framesPerSecond }
+                val bytes = encode(index, fps)
                 val elapsed = android.os.SystemClock.elapsedRealtime() - started
-                if (elapsed > SEGMENT_FRAMES / 48L) {
-                    com.infinifolder.storage.DiagnosticLog.record("cast.visualization.segment.slow",
-                        "segment=$index encodingMs=$elapsed")
-                }
                 synchronized(lock) {
                     if (!closed) {
+                        if ((index + 1L) * SEGMENT_FRAMES <= frames) pacing.record(elapsed)
+                        if (elapsed > SEGMENT_FRAMES / 48L || pacing.framesPerSecond != fps) {
+                            com.infinifolder.storage.DiagnosticLog.record("cast.visualization.segment.slow",
+                                "segment=$index encodingMs=$elapsed fps=$fps nextFps=${pacing.framesPerSecond}")
+                        }
                         cached[index] = bytes
-                        if (cached.size > 5) cached.remove(cached.keys.first())
+                        if (cached.size > 10) cached.remove(cached.keys.first())
                     }
                 }
                 completed = true
@@ -104,13 +149,13 @@ internal class CastVisualizationStream private constructor(
     }
 
     private fun readAheadLocked() {
-        if (closed || pending.isNotEmpty()) return
-        val next = (latestRequest + 1..minOf(latestRequest + READ_AHEAD_SEGMENTS, segmentCount - 1))
+        if (closed || latestRequest < 0 || pending.isNotEmpty() || pacing.needsAudioFallback) return
+        val next = (latestRequest + 1..minOf(latestRequest + readAheadLimit, segmentCount - 1))
             .firstOrNull { it !in cached } ?: return
         enqueueLocked(next)
     }
 
-    private fun encode(index: Int): ByteArray {
+    private fun encode(index: Int, fps: Int): ByteArray {
         checkRunning()
         val offsetFrames = index.toLong() * SEGMENT_FRAMES
         val frameCount = minOf(SEGMENT_FRAMES.toLong(), frames - offsetFrames).toInt()
@@ -136,25 +181,32 @@ internal class CastVisualizationStream private constructor(
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, AAC_FRAMES * 4)
         }
         val audioUnits = arrayOfNulls<ByteArray>(segment.accessUnits)
+        var remainingUnits = audioUnits.size
         Encoder(audioFormat, false) { sample ->
-            segment.unitAt(sample.timeUs)?.let { unit -> audioUnits[unit] = sample.bytes }
+            segment.unitAt(sample.timeUs)?.let { unit ->
+                if (audioUnits[unit] == null) remainingUnits--
+                audioUnits[unit] = sample.bytes
+            }
         }.use { audio ->
             for (frame in 0 until segment.pcmFrames step AAC_FRAMES) {
                 audio.enqueue(playback, frame * 4, AAC_FRAMES * 4, timeUs(frame.toLong()), false)
             }
             audio.enqueue(playback, 0, 0, timeUs(segment.pcmFrames.toLong()), true)
-            audio.drain(true)
+            // Some encoders return EOS during enqueue's opportunistic drain.
+            // Padding after the last published unit is never needed by the muxer.
+            audio.drain(true) { remainingUnits == 0 }
         }
         audioUnits.forEachIndexed { index, unit ->
             samples += EncodedSample(false, timeUs(index.toLong() * AAC_FRAMES),
                 checkNotNull(unit) { "Cast AAC encoder left a gap at access unit $index" })
         }
 
-        val fx = renderer ?: CastFxRenderer(WIDTH, HEIGHT, FPS, track.artwork ?: track.directoryArtwork).also { renderer = it }
+        val fx = renderer ?: CastFxRenderer(WIDTH, HEIGHT, track.artwork ?: track.directoryArtwork).also { renderer = it }
+        val framesBetweenImages = 48_000 / fps
         val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, WIDTH, HEIGHT).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 850_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+            setInteger(MediaFormat.KEY_BIT_RATE, 550_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 10)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
         }
@@ -164,11 +216,11 @@ internal class CastVisualizationStream private constructor(
             fx.begin(checkNotNull(video.surface), previousIndex + 1 != index, selection())
             try {
                 fx.analyze(playback, pcmOffset, offsetFrames, frameCount)
-                for (first in 0 until frameCount step VIDEO_FRAME_SAMPLES) {
+                for (first in 0 until frameCount step framesBetweenImages) {
                     checkRunning()
                     val positionUs = timeUs(first.toLong())
                     fx.draw(playback, pcmOffset + first * 4, startUs + positionUs, positionUs,
-                        (offsetFrames + first) / VIDEO_FRAME_SAMPLES)
+                        (offsetFrames + first) / 4_800, 1f / fps)
                     video.drain(false)
                 }
                 video.finish()
@@ -213,6 +265,7 @@ internal class CastVisualizationStream private constructor(
         private val info = MediaCodec.BufferInfo()
         private var config = ByteArray(0)
         private var firstVideo = true
+        private var outputEnded = false
 
         init {
             try {
@@ -246,9 +299,9 @@ internal class CastVisualizationStream private constructor(
             drain(true)
         }
 
-        fun drain(waitForEnd: Boolean) {
+        fun drain(waitForEnd: Boolean, complete: () -> Boolean = { false }) {
             val deadline = System.nanoTime() + 4_000_000_000L
-            while (true) {
+            while (!outputEnded && !complete()) {
                 checkRunning()
                 when (val output = codec.dequeueOutputBuffer(info, if (waitForEnd) 10_000 else 0)) {
                     MediaCodec.INFO_TRY_AGAIN_LATER -> if (!waitForEnd) return
@@ -261,11 +314,11 @@ internal class CastVisualizationStream private constructor(
                         }.fold(ByteArray(0)) { all, part -> all + part }
                     }
                     else -> if (output >= 0) {
-                        val ended = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        outputEnded = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                         try {
                             if (info.size > 0) read(output)
                         } finally { codec.releaseOutputBuffer(output, false) }
-                        if (ended) return
+                        if (outputEnded || complete()) return
                     }
                 }
                 if (waitForEnd) check(System.nanoTime() < deadline) {
@@ -312,17 +365,15 @@ internal class CastVisualizationStream private constructor(
     }
 
     companion object {
-        private const val WIDTH = 512
-        private const val HEIGHT = 288
-        private const val FPS = 20
-        private const val VIDEO_FRAME_SAMPLES = 48_000 / FPS
-        private const val SEGMENT_FRAMES = 76_800 // 1.6 seconds, 32 video frames and 75 AAC frames.
-        private const val READ_AHEAD_SEGMENTS = 2
+        private const val WIDTH = 384
+        private const val HEIGHT = 216
+        private const val SEGMENT_FRAMES = 76_800 // 1.6 seconds and 75 AAC access units.
+        private const val READ_AHEAD_SEGMENTS = 4
 
         fun prepare(context: Context, track: AudioTrack, selection: () -> FxPipelineSnapshot,
-            cancelled: () -> Boolean): CastVisualizationStream {
+            initiallyQueued: Boolean, cancelled: () -> Boolean): CastVisualizationStream {
             val pcm = AudioTranscoder.openContinuous(context, listOf(track), cancelled)
-            val stream = CastVisualizationStream(pcm, track, selection)
+            val stream = CastVisualizationStream(pcm, track, selection, initiallyQueued)
             try {
                 if (cancelled()) throw InterruptedIOException("Cast visualization canceled")
                 return stream

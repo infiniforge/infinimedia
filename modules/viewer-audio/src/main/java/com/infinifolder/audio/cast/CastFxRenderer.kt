@@ -27,7 +27,6 @@ import kotlin.math.sqrt
 internal class CastFxRenderer(
     private val width: Int,
     private val height: Int,
-    framesPerSecond: Int,
     artwork: Bitmap?,
 ) : Closeable {
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -43,8 +42,8 @@ internal class CastFxRenderer(
     private var graph = pipeline.graph(hasImageSource = false)
     private val palette = FxMetadataChannels(artwork?.let { ArtworkPaletteDetector.detect(it).toChannels() }.orEmpty())
     private val tempo = AudioTempoEstimator()
-    private val frameSeconds = 1f / framesPerSecond
-    private val samples = FloatArray((48_000 / framesPerSecond) * 2)
+    // Keep the signal-analysis window consistent when video cadence changes.
+    private val samples = FloatArray(3_200 * 2)
     private val waveform = FloatArray(128)
     private val bands = FloatArray(16)
     private val smoothBands = FloatArray(16)
@@ -120,7 +119,7 @@ internal class CastFxRenderer(
         return value / 32768f
     }
 
-    fun draw(pcm: ByteArray, offset: Int, timelineUs: Long, encoderUs: Long, frameIndex: Long) {
+    fun draw(pcm: ByteArray, offset: Int, timelineUs: Long, encoderUs: Long, frameIndex: Long, frameSeconds: Float) {
         for (index in samples.indices) samples[index] = sample16(pcm, offset + index * 2)
         val levels = AudioSignalAnalysis.pcm(samples, 2, 48_000, waveform, bands)
         val sampleTime = timelineUs * 1000L

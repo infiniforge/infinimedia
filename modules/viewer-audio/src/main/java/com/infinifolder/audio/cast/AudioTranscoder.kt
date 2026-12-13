@@ -10,6 +10,7 @@ import com.infinifolder.viewer.AudioPlaybackInput
 import com.infinifolder.viewer.AudioTrack
 import com.infinifolder.viewer.PlaylistMediaKind
 import com.infinifolder.viewer.VideoPlaybackInput
+import io.github.gretchycat.infiniselect.InfiniSelect
 import io.github.gretchycat.infinistream.*
 import java.io.Closeable
 import java.io.EOFException
@@ -89,22 +90,26 @@ object AudioTranscoder {
         videoMimeType(track) ?: throw IOException("Cast requires a supported MP4 or WebM video")
     } else getMimeType(track.uri, track.fileName)
 
+    private fun resolveAccess(context: Context, track: AudioTrack) = InfiniSelect.requireSelectedSource(
+        context, track.uri, track.authoritativeUri.toString(), track.fileName, track.sourceMimeType)
+
     internal fun open(context: Context, track: AudioTrack, cancelled: () -> Boolean): PreparedAudio {
         if (cancelled() || Thread.currentThread().isInterrupted) throw InterruptedIOException("Cast source cancelled")
+        val access = resolveAccess(context, track)
         val rawHint = track.decoderExtension != null
         val video = track.mediaKind == PlaylistMediaKind.VIDEO
         val direct = video || !rawHint && isDirectlyPlayableByCast(track.uri,track.fileName)
         val mime = castMimeType(track)
         if (direct && track.startByte <= 0 && track.lengthBytes <= 0) {
-            val input = VideoPlaybackInput.open(context, track.uri)
+            val input = VideoPlaybackInput.open(context, access.contentUri)
             val resource = object : SourceResource by input.resource {
                 override val metadata = input.resource.metadata.copy(name = track.fileName,
                     content = input.resource.metadata.content.copy(mimeType = mime))
             }
             return PreparedAudio(resource, input)
         }
-        val input = AudioPlaybackInput.open(context,track.uri,track.fileName,
-            requiresFile = rawHint, metadataOnly = direct)
+        val input = AudioPlaybackInput.open(context, access.contentUri, track.fileName,
+            requiresFile = rawHint, metadataOnly = direct, sourceUri = access.authoritativeUri, streamingPlayback = true)
         var wave: AudioWaveSource? = null
         var scratch: File? = null
         var sourceSlice: File? = null
@@ -213,7 +218,7 @@ object AudioTranscoder {
         // Building an optional Cast timeline must leave unstreamable tracks on the
         // individual item path instead of staging or rendering them up front.
         if (needsFile) throw AudioPreparationRequiredException(track.fileName)
-        val directInput = VideoPlaybackInput.open(context, track.uri)
+        val directInput = VideoPlaybackInput.open(context, resolveAccess(context, track).contentUri)
         if (Capability.POSITIONAL_READ !in directInput.resource.metadata.capabilities ||
             directInput.resource.metadata.length == null) {
             directInput.close()

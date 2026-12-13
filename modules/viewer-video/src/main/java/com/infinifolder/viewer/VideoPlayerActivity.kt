@@ -44,7 +44,6 @@ class VideoPlayerActivity : ViewerActivity() {
     private val loadGeneration = AtomicInteger()
     private val sourceExecutor = Executors.newSingleThreadExecutor()
     private var sourceJob: Future<*>? = null
-    private var resumeAfterCastHandoff = false
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var videoContainer: FrameLayout
@@ -329,7 +328,6 @@ class VideoPlayerActivity : ViewerActivity() {
                     cast.castVideo(this@VideoPlayerActivity, uri, displayName, videoInputMetadata.content.mimeType,
                         reference, videoPlayer.positionMs, playing)
                     // The Cast player now owns the video while this viewer is underneath it.
-                    resumeAfterCastHandoff = playing
                     if (playing) videoPlayer.pause()
                 }
             }, LinearLayout.LayoutParams(-2, dp(34)))
@@ -745,14 +743,6 @@ class VideoPlayerActivity : ViewerActivity() {
             hideControls()
         } else {
             showControls()
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (resumeAfterCastHandoff) {
-            resumeAfterCastHandoff = false
-            videoPlayer.play()
         }
     }
 

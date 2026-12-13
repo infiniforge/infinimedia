@@ -76,27 +76,62 @@ audio-only Cast route uses the receiver’s reported position. If a direct
 compressed Cast stream has no exact PCM seek support, the handset still
 displays its spectrum and meters through the existing analyzer.
 
-## Cast visual output
+## Cast playback
 
-The Cast sender chooses between the audio route and screen playback using
-the receiver's advertised video-output capability. Standalone video's Cast
-action hands the granted URI, starting position, and playback state to the
-playlist player. Compatible queued videos are served through the existing
-range-capable storage adapter, with their original video and audio tracks.
-The Cast server reads up to 512 KiB ahead per video request while the receiver
-drains the connection. It sends the first block as soon as it is available and
-logs source-read and receiver-write timing independently.
+The Cast button uses the Cast SDK's MediaRouter control. It opens Android's
+system output switcher where available and the standard MediaRouter chooser
+or controller on other devices. The SDK owns an enabled remote media session
+so Android handles hardware volume keys and shows its receiver volume panel.
+The same SDK session provides the receiver's media notification controls.
+The handset's media session and local volume and balance controls are inactive
+while the receiver owns playback. A service notification keeps the LAN sender
+available in the background.
 
-For songs on a screen, libinfinisound supplies normalized PCM. A
-session-owned EGL encoder renders the selected libinfinifx graph with audio
-metadata computed from that PCM. The localhost/LAN Cast server exposes a
-token-scoped HLS playlist and lazily encoded MPEG-TS segments. Each segment
-starts with an independently decodable AVC frame and contains timestamped
-AAC-LC audio. The AAC encoder receives neighboring PCM on both sides of each
-segment. Only access units on that segment's presentation timeline are sent,
-so the start of each segment does not include a fresh encoder warm-up.
-A bounded cache holds recent segments, and route/track changes
-retire the stream and its PCM and encoder resources.
+Stopping Cast ends playback on the receiver and leaves the handset paused.
+Session callbacks distinguish preparation, buffering, playback, and pause.
+Progress and queue transitions use the receiver's current media identifier, so a
+late status from a replaced item cannot advance the playlist. If the control
+connection is temporarily suspended, the handset stays silent. On reconnect
+InfiniMedia adopts only the active or preloaded stream from its own queue.
+
+The native receiver queue gives upcoming items up to 45 seconds to preload.
+InfiniMedia reserves prepared sources, keeps up to 256 KiB of the beginning of
+each upcoming seekable item, and serves those bytes directly on range requests.
+For compatible audio-only playback, groups of up to four exact-frame,
+positionally readable songs share one normalized PCM/WAVE stream. The bounded
+preparation window for a foreground load keeps a slow source from holding up
+the session. Separate receiver items, including groups, use native preloading
+and may still have receiver-dependent gaps. Unsupported files can use the
+individual-item path without changing their local playback status.
+
+A screen receiver gets compatible video with its original audio or 384×216
+HLS visualization with H.264 and AAC at 10 fps. Each visualization segment starts with
+an independently decodable picture. Neighboring PCM warms the encoder across
+segment boundaries, and the bounded cache prepares up to four segments ahead.
+The next visualization is warmed while the current item plays. The renderer drops to 5 fps when encoding starts falling behind and falls
+back to audio after sustained overload at that rate. It prewarms the next
+visualization only when the current stream has enough buffered drawings and
+encoder time to spare. If the current track is about to end without that
+headroom, the sender queues audio for the next track. Video byte ranges keep up to 512 KiB in flight while the receiver drains the socket.
+
+The December 13 diagnostic capture recorded 21 AAC segment-finish errors
+and 40 visualization segments whose preparation exceeded their 1.6-second
+playback duration. The encoder now remembers EOS even when it arrives during
+an opportunistic drain, and it can finish once all published AAC access units
+are available. If a requested segment still fails, the sender falls back to
+audio at the receiver position. The same capture showed source-preparation
+failures, so next-track preparation now resolves each authoritative source
+through libinfiniselect before opening its access URI. A later capture shows
+a 7.6-second buffer stall at the same receiver position while the encoder
+repeatedly spent more than 1.6 seconds producing 1.6-second segments.
+
+For device acceptance, compare a known gapless album on a speaker and screen.
+Test transitions with a slow source as well as local files. Pause and seek during
+buffering, change the queued order, and stop from both the route controller and
+the app. Confirm the receiver stops, the handset stays paused, and hardware
+volume controls follow the selected route. Sender unit tests cover stream
+continuity and delayed receiver status, while receiver buffering, audible gaps,
+and Android route behavior need a connected device.
 
 ## Storage boundary
 
