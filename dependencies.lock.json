@@ -3,43 +3,43 @@
   "repositories": {
     "libinfinicanvas": {
       "url": "https://github.com/infiniforge/libinfinicanvas.git",
-      "commit": "cffec37d501a5fe2472288c21708acca6875bc34"
+      "commit": "f8bc981e5e6e37dcf4d4dd48a79e5dca332dcfec"
     },
     "libinfinicore": {
       "url": "https://github.com/infiniforge/libinfinicore.git",
-      "commit": "4e34f18cb6f1c96d78afb93913d18792da3a7aa7"
+      "commit": "cc8b839250f51fea8c909a1e3c3367749c9ecacf"
     },
     "libinfinifx": {
       "url": "https://github.com/infiniforge/libinfinifx.git",
-      "commit": "c1475c7a20c3f22068743ff77a88f8e901b0c805"
+      "commit": "c449b214f89ba31eb76fc3e912230fd58fb2a4ee"
     },
     "libinfiniscribe": {
       "url": "https://github.com/infiniforge/libinfiniscribe.git",
-      "commit": "4fec58cbcd23f7815bfef31b7ca10358fc6e8589"
+      "commit": "2a0b91a2189f5eaec7230c0045fbca6b762b0955"
     },
     "libinfiniselect": {
       "url": "https://github.com/infiniforge/libinfiniselect.git",
-      "commit": "f2ca1c62b57387e67ef9565abc9b0f89438b8fae"
+      "commit": "a7afa6dab915d0ef8d1889026dc453dc0cab280b"
     },
     "libinfinisound": {
       "url": "https://github.com/infiniforge/libinfinisound.git",
-      "commit": "580897c6d28fac65efab40ba25364856cceb7f4d"
+      "commit": "f9a97c06800d683956ad134b4fadd376fd2b85c1"
     },
     "libinfinistream": {
       "url": "https://github.com/infiniforge/libinfinistream.git",
-      "commit": "6e84bcd71292dff0fe7a042881b06408d4d70211"
+      "commit": "a38121daab1e997fa4a066edd3736ee4b32f9cc4"
     },
     "libinfiniui": {
       "url": "https://github.com/infiniforge/libinfiniui.git",
-      "commit": "d88412f2dc55cad45b3bf5ddbde961aa588071b8"
+      "commit": "507cd12362a40d4f0ed628e551143825b1aaa73f"
     },
     "libinfinivideo": {
       "url": "https://github.com/infiniforge/libinfinivideo.git",
-      "commit": "89bc66e49636e7b626662ee7746b14f574aacd00"
+      "commit": "0728396900a616b059a9fda642f7d4de2a592626"
     },
     "libinfinibug": {
       "url": "https://github.com/infiniforge/libinfinibug.git",
-      "commit": "1c2a2ee2a39d474eabc6b3c2514d6ef742945566"
+      "commit": "84efb0168e9c65ae4f8f1ab3e9a2e18f8e764420"
     }
   }
 }
